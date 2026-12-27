@@ -1,0 +1,16 @@
+{
+  "name": "gaegol-storage",
+  "version": "0.1.0",
+  "private": true,
+  "description": "개골저장소: 기기와 브라우저를 가리지 않는 개인 즐겨찾기 보관함",
+  "type": "module",
+  "scripts": {
+    "test": "node --test \"tests/unit/*.test.js\"",
+    "test:db": "node --test --test-concurrency=1 \"tests/db/*.test.js\"",
+    "test:e2e": "node tests/e2e/run.js"
+  },
+  "devDependencies": {
+    "fake-indexeddb": "^6.0.0",
+    "pg": "^8.13.0"
+  }
+}

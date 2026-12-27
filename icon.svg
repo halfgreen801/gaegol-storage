@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="개골저장소">
+  <rect width="512" height="512" rx="96" fill="#22312f"/>
+  <path d="M104 142c0-31 25-56 56-56h192c31 0 56 25 56 56v228c0 31-25 56-56 56H160c-31 0-56-25-56-56V142Z" fill="#f9fbfb"/>
+  <path d="M296 86h72v150l-36-30-36 30V86Z" fill="#2c7a68"/>
+  <rect x="144" y="150" width="120" height="28" rx="14" fill="#3d6fc0"/>
+  <rect x="144" y="266" width="224" height="26" rx="13" fill="#cfdada"/>
+  <rect x="144" y="318" width="224" height="26" rx="13" fill="#cfdada"/>
+  <rect x="144" y="370" width="140" height="26" rx="13" fill="#cfdada"/>
+</svg>

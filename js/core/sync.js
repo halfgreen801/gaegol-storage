@@ -1,0 +1,110 @@
+// 기기 안 보관소와 서버를 맞추는 절차.
+//
+// 원칙
+// - 서버는 저장할 때마다 줄에 번호(rev)를 새로 붙인다. 기기는 "마지막으로 받은 번호"만
+//   기억하고, 그 뒤 번호의 줄만 받는다.
+// - 같은 항목을 두 기기에서 고쳤으면 나중에 고친 쪽(edited_at)이 남는다. 이 판정은
+//   기기(받을 때)와 서버(올릴 때) 양쪽에서 같은 규칙으로 한다.
+// - 지운 항목도 '지웠다'는 표시가 붙은 줄로 서버에 남는다. 그래서 오래 꺼 두었던
+//   기기도 지운 사실을 놓치지 않는다.
+
+import { findProblem, toRow } from "./model.js";
+
+export const PULL_PAGE = 500;
+export const PUSH_BATCH = 100;
+
+/**
+ * 서버와 주고받다 생긴 문제.
+ * kind: 'network'(연결 안 됨) | 'auth'(로그인 필요) | 'setup'(표가 아직 없음) |
+ *       'permission'(권한 없음) | 'data'(이 항목의 내용을 서버가 거절) | 'server' | 'unknown'
+ */
+export class RemoteError extends Error {
+  constructor(kind, message, { status = 0, code = "" } = {}) {
+    super(message);
+    this.name = "RemoteError";
+    this.kind = kind;
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function pullAll(store, remote, from, stats, seen) {
+  let cursor = from;
+  for (;;) {
+    const rows = await remote.pull(cursor, PULL_PAGE);
+    if (!rows.length) return;
+    const last = Number(rows[rows.length - 1].rev);
+    if (!(last > cursor)) {
+      throw new RemoteError("server", "서버가 보낸 순서 번호가 올바르지 않습니다");
+    }
+    const changed = await store.applyRemote(rows);
+    stats.pulled += rows.length;
+    stats.changed.push(...changed);
+    if (seen) for (const row of rows) seen.add(row.id);
+    cursor = last;
+  }
+}
+
+async function pushRows(store, remote, batch, stats) {
+  const sendable = [];
+  for (const item of batch) {
+    const problem = findProblem(item);
+    if (problem) {
+      stats.changed.push(...(await store.markFailed(item, problem)));
+      stats.failed += 1;
+    } else {
+      sendable.push(item);
+    }
+  }
+  if (!sendable.length) return;
+
+  let accepted;
+  try {
+    accepted = await remote.push(sendable.map(toRow));
+  } catch (error) {
+    if (!(error instanceof RemoteError) || error.kind !== "data") throw error;
+    // 묶음 가운데 한 줄만 문제여도 묶음 전체가 거절된다. 하나씩 다시 보내 문제의 줄을 가려낸다.
+    if (sendable.length === 1) {
+      stats.changed.push(...(await store.markFailed(sendable[0], error.message)));
+      stats.failed += 1;
+      return;
+    }
+    for (const item of sendable) await pushRows(store, remote, [item], stats);
+    return;
+  }
+  stats.changed.push(...(await store.markPushed(sendable, accepted)));
+  stats.pushed += accepted.length;
+  // 서버가 더 나중 수정을 이미 갖고 있어 받아들이지 않은 줄. 바로 뒤의 받기에서 정리된다.
+  stats.superseded += sendable.length - accepted.length;
+}
+
+/**
+ * 한 번 맞춘다: 받기 → 올리기 → (올린 것이 있으면) 다시 받기.
+ * full: 서버의 전체 목록을 처음부터 다시 받고, 서버에 없는 항목을 휴지통으로 옮긴다.
+ * includeFailed: 전에 거절당한 항목도 다시 올려 본다.
+ * 결과: { pulled, pushed, superseded, failed, trashed, changed: 바뀐 항목들 }
+ */
+export async function syncOnce({ store, remote, full = false, includeFailed = false, nowMs = Date.now() }) {
+  const stats = { pulled: 0, pushed: 0, superseded: 0, failed: 0, trashed: 0, changed: [] };
+
+  const cursor = full ? 0 : Number(await store.getMeta("cursor")) || 0;
+  const seen = full ? new Set() : null;
+  await pullAll(store, remote, cursor, stats, seen);
+  if (full) {
+    const trashed = await store.trashMissing(seen, new Date(nowMs).toISOString());
+    stats.trashed = trashed.length;
+    stats.changed.push(...trashed);
+  }
+
+  const dirty = await store.getDirty({ includeFailed });
+  for (let i = 0; i < dirty.length; i += PUSH_BATCH) {
+    await pushRows(store, remote, dirty.slice(i, i + PUSH_BATCH), stats);
+  }
+
+  if (stats.pushed || stats.superseded) {
+    await pullAll(store, remote, Number(await store.getMeta("cursor")) || 0, stats, null);
+  }
+
+  await store.setMeta("lastSyncAt", new Date(nowMs).toISOString());
+  return stats;
+}

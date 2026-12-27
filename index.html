@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="ko" data-theme="auto">
+  <head>
+    <meta charset="utf-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; script-src-attr 'none'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://uhwqzujuerceoysiuupa.supabase.co; object-src 'none'; base-uri 'self'; form-action 'self'; manifest-src 'self'; worker-src 'self'">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="referrer" content="no-referrer">
+    <meta name="robots" content="noindex, nofollow">
+    <meta name="color-scheme" content="light dark">
+    <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#111413" media="(prefers-color-scheme: dark)">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-title" content="개골저장소">
+    <title>개골저장소</title>
+    <link rel="manifest" href="manifest.webmanifest">
+    <link rel="icon" href="icon.svg" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="apple-touch-icon.png">
+    <link rel="stylesheet" href="styles.css">
+    <script src="js/theme-init.js"></script>
+  </head>
+  <body>
+    <svg class="sprite" aria-hidden="true" focusable="false">
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 20 20"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5 9.5 17 19 7.5"/></symbol>
+      <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+      <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></symbol>
+      <symbol id="i-bookmark" viewBox="0 0 24 24"><path d="M6.5 3.5h11v17L12 16.4l-5.5 4.1z"/></symbol>
+      <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6.3C8.6 4.6 5.6 4.5 3 5.5v13c2.6-1 5.6-.9 9 .8 3.4-1.7 6.4-1.8 9-.8v-13c-2.6-1-5.6-.9-9 .8zM12 6.3v13"/></symbol>
+      <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M3 13.5 5.8 5h12.4L21 13.5V18a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1zM3 13.5h5l1.2 2.2h5.6L16 13.5h5"/></symbol>
+      <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2 2.5h8.5A1.5 1.5 0 0 1 21 9v8.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/></symbol>
+      <symbol id="i-tag" viewBox="0 0 24 24"><path d="M3 12.4V5a2 2 0 0 1 2-2h7.4a2 2 0 0 1 1.4.6l6.6 6.6a2 2 0 0 1 0 2.8l-7.4 7.4a2 2 0 0 1-2.8 0l-6.6-6.6a2 2 0 0 1-.6-1.4z"/><circle cx="8" cy="8" r="1.2"/></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></symbol>
+      <symbol id="i-edit" viewBox="0 0 24 24"><path d="m4 20 1-4L16.5 4.5a2.1 2.1 0 0 1 3 3L8 19z"/></symbol>
+      <symbol id="i-restore" viewBox="0 0 24 24"><path d="M4 9h10a5 5 0 0 1 0 10H8M4 9l4-4M4 9l4 4"/></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/></symbol>
+      <symbol id="i-warning" viewBox="0 0 24 24"><path d="M12 4 21 20H3zM12 10v4.5M12 17.3v.2"/></symbol>
+    </svg>
+
+    <div id="bootView" class="boot" role="status">
+      <img src="icon.svg" alt="" width="64" height="64">
+      <p id="bootText">여는 중…</p>
+    </div>
+
+    <main id="loginView" class="login" hidden>
+      <form id="loginForm" class="login-card" novalidate>
+        <img src="icon.svg" alt="" width="72" height="72" class="login-logo">
+        <h1>개골저장소</h1>
+        <p class="login-lead">어느 기기, 어느 브라우저에서든 같은 즐겨찾기</p>
+        <label class="field">
+          <span>이메일</span>
+          <input id="loginEmail" type="email" name="email" autocomplete="username" inputmode="email" autocapitalize="none" spellcheck="false" required>
+        </label>
+        <label class="field">
+          <span>비밀번호</span>
+          <input id="loginPassword" type="password" name="password" autocomplete="current-password" required>
+        </label>
+        <p id="loginError" class="form-error" role="alert" hidden></p>
+        <button id="loginSubmit" class="btn primary block" type="submit">로그인</button>
+        <p class="login-hint">개골튜브와 같은 계정으로 로그인합니다.</p>
+      </form>
+    </main>
+
+    <div id="appView" class="app" hidden>
+      <header class="topbar">
+        <button id="navToggle" class="icon-btn only-narrow" type="button" aria-label="폴더와 태그 열기" aria-controls="sidebar" aria-expanded="false">
+          <svg class="icon"><use href="#i-menu"/></svg>
+        </button>
+        <a class="brand" href="./" aria-label="개골저장소 처음 화면">
+          <img src="icon.svg" alt="" width="28" height="28">
+          <span class="brand-name">개골저장소</span>
+        </a>
+        <label class="search">
+          <svg class="icon"><use href="#i-search"/></svg>
+          <input id="searchInput" type="search" placeholder="제목, 주소, 메모, 태그에서 찾기" aria-label="찾기" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="search">
+        </label>
+        <button id="syncButton" class="sync-pill" type="button" data-phase="idle" aria-label="동기화 상태">
+          <span class="sync-dot" aria-hidden="true"></span>
+          <span id="syncText" class="sync-text"></span>
+        </button>
+        <button id="addButton" class="btn primary only-wide" type="button">
+          <svg class="icon"><use href="#i-plus"/></svg>
+          <span>추가</span>
+        </button>
+        <button id="settingsButton" class="icon-btn" type="button" aria-label="설정">
+          <svg class="icon"><use href="#i-settings"/></svg>
+        </button>
+      </header>
+
+      <div class="layout">
+        <nav id="sidebar" class="sidebar" aria-label="보기 고르기">
+          <div id="navViews" class="nav-group"></div>
+          <section class="nav-section">
+            <h2>폴더</h2>
+            <div id="navFolders" class="nav-group"></div>
+          </section>
+          <section class="nav-section">
+            <h2>태그</h2>
+            <div id="navTags" class="tag-cloud"></div>
+          </section>
+          <div id="navTrash" class="nav-group nav-bottom"></div>
+        </nav>
+        <div id="scrim" class="scrim" hidden></div>
+
+        <section class="content" aria-label="항목 목록">
+          <div id="banner" class="banner" role="status" hidden></div>
+          <div class="list-head">
+            <div class="list-title">
+              <h1 id="listTitle">전체</h1>
+              <span id="listCount" class="list-count"></span>
+            </div>
+            <div class="list-tools">
+              <button id="folderRenameButton" class="btn quiet" type="button" hidden>폴더 이름 바꾸기</button>
+              <label class="select">
+                <span class="visually-hidden">정렬</span>
+                <select id="sortSelect">
+                  <option value="newest">최근 순</option>
+                  <option value="oldest">오래된 순</option>
+                  <option value="title">제목 순</option>
+                  <option value="edited">최근 고친 순</option>
+                </select>
+              </label>
+              <button id="selectButton" class="btn quiet" type="button" aria-pressed="false">선택</button>
+            </div>
+          </div>
+          <p id="scopeHint" class="scope-hint" hidden></p>
+          <ul id="list" class="list"></ul>
+          <div id="listSentinel" class="sentinel" aria-hidden="true"></div>
+          <div id="emptyState" class="empty" hidden></div>
+        </section>
+      </div>
+
+      <div id="bulkBar" class="bulk-bar" role="toolbar" aria-label="선택한 항목에 할 일" hidden>
+        <label class="bulk-all"><input id="bulkAll" type="checkbox"> <span id="bulkCount">0개 선택</span></label>
+        <div class="bulk-actions">
+          <button id="bulkMove" class="btn quiet" type="button">폴더 이동</button>
+          <button id="bulkReadOn" class="btn quiet" type="button">읽을거리에 넣기</button>
+          <button id="bulkReadOff" class="btn quiet" type="button">읽을거리에서 빼기</button>
+          <button id="bulkRestore" class="btn quiet" type="button">되살리기</button>
+          <button id="bulkDelete" class="btn quiet danger" type="button">지우기</button>
+        </div>
+        <button id="bulkDone" class="btn bulk-done" type="button">끝</button>
+      </div>
+
+      <button id="fab" class="fab only-narrow" type="button" aria-label="즐겨찾기 추가">
+        <svg class="icon"><use href="#i-plus"/></svg>
+      </button>
+    </div>
+
+    <dialog id="editorDialog" class="dialog" aria-labelledby="editorTitle">
+      <form id="editorForm" method="dialog" novalidate>
+        <header class="dialog-head">
+          <h2 id="editorTitle">즐겨찾기 추가</h2>
+          <button class="icon-btn" type="button" data-close aria-label="닫기"><svg class="icon"><use href="#i-close"/></svg></button>
+        </header>
+        <div class="dialog-body">
+          <p id="editorNotice" class="notice" hidden></p>
+          <label class="field">
+            <span>주소</span>
+            <span class="field-row">
+              <input id="editorUrl" type="url" inputmode="url" autocapitalize="none" spellcheck="false" autocomplete="off" placeholder="https://" required>
+              <button id="editorCopy" class="icon-btn" type="button" aria-label="주소 복사"><svg class="icon"><use href="#i-copy"/></svg></button>
+            </span>
+          </label>
+          <p id="editorUrlError" class="form-error" role="alert" hidden></p>
+          <label class="field">
+            <span>제목</span>
+            <input id="editorItemTitle" type="text" maxlength="300" autocomplete="off" placeholder="비워 두면 주소가 보입니다">
+          </label>
+          <label class="field">
+            <span>폴더</span>
+            <input id="editorFolder" type="text" maxlength="200" autocomplete="off" list="folderOptions" placeholder="예: 개발/웹">
+          </label>
+          <label class="field">
+            <span>태그</span>
+            <input id="editorTags" type="text" autocomplete="off" autocapitalize="none" placeholder="쉼표로 구분">
+          </label>
+          <label class="field">
+            <span>메모</span>
+            <textarea id="editorNote" rows="3" maxlength="5000" placeholder="왜 저장했는지 적어 두면 나중에 도움이 됩니다"></textarea>
+          </label>
+          <label class="switch-row">
+            <input id="editorReading" type="checkbox">
+            <span>
+              <strong>읽을거리</strong>
+              <small>나중에 읽고 지식창고로 보낼 글</small>
+            </span>
+          </label>
+        </div>
+        <footer class="dialog-foot">
+          <button id="editorDelete" class="btn quiet danger" type="button" hidden>지우기</button>
+          <span class="spacer"></span>
+          <button class="btn" type="button" data-close>취소</button>
+          <button id="editorSave" class="btn primary" type="submit">저장</button>
+        </footer>
+      </form>
+    </dialog>
+    <datalist id="folderOptions"></datalist>
+
+    <dialog id="settingsDialog" class="dialog wide" aria-labelledby="settingsTitle">
+      <header class="dialog-head">
+        <h2 id="settingsTitle">설정</h2>
+        <button class="icon-btn" type="button" data-close aria-label="닫기"><svg class="icon"><use href="#i-close"/></svg></button>
+      </header>
+      <div class="dialog-body settings">
+        <section>
+          <h3>동기화</h3>
+          <p id="settingsSyncLine" class="settings-line"></p>
+          <p id="settingsSyncDetail" class="settings-detail"></p>
+          <div class="button-row">
+            <button id="syncNowButton" class="btn" type="button">지금 맞추기</button>
+            <button id="retryFailedButton" class="btn" type="button" hidden>올리지 못한 항목 다시 올리기</button>
+            <button id="diagnoseButton" class="btn quiet" type="button">연결 점검</button>
+            <button id="fullSyncButton" class="btn quiet" type="button">전체 다시 맞추기</button>
+          </div>
+          <div id="diagnosis" class="diagnosis" hidden>
+            <pre id="diagnosisText"></pre>
+            <button id="diagnosisCopy" class="btn quiet" type="button">결과 복사</button>
+          </div>
+        </section>
+
+        <section>
+          <h3>가져오기</h3>
+          <p class="settings-detail">브라우저에서 내보낸 즐겨찾기 파일(HTML)이나 개골저장소 백업 파일(JSON)을 고릅니다. 이미 있는 주소는 다시 넣지 않습니다.</p>
+          <div class="button-row">
+            <button id="importButton" class="btn" type="button">파일 고르기</button>
+            <input id="importFile" type="file" accept=".html,.htm,.json,text/html,application/json" hidden>
+          </div>
+        </section>
+
+        <section>
+          <h3>내보내기</h3>
+          <p class="settings-detail">즐겨찾기 파일은 다른 브라우저에 넣을 때, 백업 파일은 전체를 보관해 둘 때 씁니다.</p>
+          <div class="button-row">
+            <button id="exportHtmlButton" class="btn" type="button">즐겨찾기 파일 (HTML)</button>
+            <button id="exportJsonButton" class="btn" type="button">백업 파일 (JSON)</button>
+          </div>
+        </section>
+
+        <section>
+          <h3>화면</h3>
+          <div class="segmented" role="radiogroup" aria-label="화면 밝기">
+            <label><input type="radio" name="theme" value="auto"><span>기기 설정대로</span></label>
+            <label><input type="radio" name="theme" value="light"><span>밝게</span></label>
+            <label><input type="radio" name="theme" value="dark"><span>어둡게</span></label>
+          </div>
+        </section>
+
+        <section id="installSection" hidden>
+          <h3>앱으로 설치</h3>
+          <p class="settings-detail">홈 화면이나 앱 목록에 추가하면 주소창 없이 열립니다.</p>
+          <div class="button-row">
+            <button id="installButton" class="btn" type="button">설치</button>
+          </div>
+        </section>
+
+        <section>
+          <h3>계정</h3>
+          <p id="settingsAccount" class="settings-line"></p>
+          <div class="button-row">
+            <button id="logoutButton" class="btn quiet danger" type="button">로그아웃</button>
+          </div>
+          <p id="settingsVersion" class="settings-detail"></p>
+        </section>
+      </div>
+    </dialog>
+
+    <dialog id="importDialog" class="dialog" aria-labelledby="importTitle">
+      <form id="importForm" method="dialog" novalidate>
+        <header class="dialog-head">
+          <h2 id="importTitle">가져오기</h2>
+          <button class="icon-btn" type="button" data-close aria-label="닫기"><svg class="icon"><use href="#i-close"/></svg></button>
+        </header>
+        <div class="dialog-body">
+          <dl id="importSummary" class="summary"></dl>
+          <label class="field" id="importPrefixField">
+            <span>넣을 폴더</span>
+            <input id="importPrefix" type="text" maxlength="100" autocomplete="off" list="folderOptions" placeholder="비워 두면 파일의 폴더 그대로">
+          </label>
+        </div>
+        <footer class="dialog-foot">
+          <span class="spacer"></span>
+          <button class="btn" type="button" data-close>취소</button>
+          <button id="importConfirm" class="btn primary" type="submit">가져오기</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <dialog id="askDialog" class="dialog narrow" aria-labelledby="askTitle">
+      <form id="askForm" method="dialog" novalidate>
+        <header class="dialog-head">
+          <h2 id="askTitle"></h2>
+        </header>
+        <div class="dialog-body">
+          <p id="askMessage" class="ask-message"></p>
+          <label class="field" id="askField" hidden>
+            <span id="askLabel"></span>
+            <input id="askInput" type="text" maxlength="200" autocomplete="off" list="folderOptions">
+          </label>
+        </div>
+        <footer class="dialog-foot">
+          <span class="spacer"></span>
+          <button id="askCancel" class="btn" type="button">취소</button>
+          <button id="askOk" class="btn primary" type="submit">확인</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+
+    <script src="vendor/supabase-js.min.js"></script>
+    <script src="config.js"></script>
+    <script type="module" src="js/main.js"></script>
+  </body>
+</html>
