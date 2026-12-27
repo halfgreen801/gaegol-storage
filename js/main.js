@@ -1,19 +1,37 @@
-// 개골저장소 화면 전체를 움직이는 코드: 로그인, 목록, 편집, 설정, 가져오기·내보내기.
+// 개골저장소 화면 전체를 움직이는 코드: 로그인, 목록, 편집, 폴더 관리, 설정, 가져오기·내보내기.
 
 import { buildBackup, parseBackup } from "./core/backup.js";
 import { buildBookmarksHtml, parseBookmarksHtml } from "./core/bookmarks-html.js";
-import { buildFolderTree, countTags, countViews, filterItems, isInFolder, listFolders } from "./core/filter.js";
+import { countTags, countViews, filterItems } from "./core/filter.js";
+import {
+  adoptFolders,
+  buildFolderTree,
+  flattenTree,
+  FOLDER_CODEC,
+  FOLDER_NAME_MAX,
+  isWithin,
+  liveFolders,
+  nameOf,
+  parentOf,
+  planCreate,
+  planDelete,
+  planMove,
+  planRename,
+  planReorder,
+  planResetOrder,
+  planRestore,
+} from "./core/folders.js";
 import { planImport } from "./core/importer.js";
 import { createDeviceKv } from "./core/device-kv.js";
-import { cleanFolder, cleanNote, cleanTags, cleanTitle, createItem, TRASH_DAYS } from "./core/model.js";
-import { createRemote } from "./core/remote-supabase.js";
+import { cleanFolder, cleanNote, cleanTags, cleanTitle, createItem, LIMITS, TRASH_DAYS } from "./core/model.js";
+import { createFolderRemote, createRemote } from "./core/remote-supabase.js";
 import { openStore } from "./core/store.js";
 import { RemoteError } from "./core/sync.js";
 import { displayHost, displayUrl, extractUrlFromText, parseUserUrl, urlKey } from "./core/urls.js";
 import { createSyncController } from "./sync-controller.js";
 import { $, clear, h, hueOf, icon, relativeDay, relativeTime } from "./ui/dom.js";
 
-const VERSION = "0.1.1";
+const VERSION = "0.2.0";
 const THEME_KEY = "gaegol-storage:theme";
 const LAST_USER_KEY = "gaegol-storage:last-user";
 const INCOMING_KEY = "gaegol-storage:incoming";
@@ -27,18 +45,23 @@ const deviceKv = createDeviceKv();
 
 const els = {};
 for (const id of [
-  "bootView", "bootText", "loginView", "loginForm", "loginEmail", "loginPassword", "loginError", "loginSubmit",
+  "bootView", "bootText", "bootRetry", "loginView", "loginForm", "loginEmail", "loginPassword", "loginError", "loginSubmit",
   "appView", "navToggle", "searchInput", "syncButton", "syncText", "addButton", "settingsButton", "sidebar",
   "navViews", "navFolders", "navTags", "navTrash", "scrim", "banner", "listTitle", "listCount",
-  "folderRenameButton", "sortSelect", "selectButton", "scopeHint", "list", "listSentinel", "emptyState",
+  "folderManageButton", "folderManageHere", "sortSelect", "selectButton", "scopeHint", "list", "listSentinel", "emptyState",
   "bulkBar", "bulkAll", "bulkCount", "bulkMove", "bulkReadOn", "bulkReadOff", "bulkRestore", "bulkDelete", "bulkDone",
   "fab", "editorDialog", "editorForm", "editorTitle", "editorNotice", "editorUrl", "editorCopy", "editorUrlError",
-  "editorItemTitle", "editorFolder", "editorTags", "editorNote", "editorReading", "editorDelete", "editorSave",
+  "editorItemTitle", "editorFolder", "editorNewFolder", "editorTags", "editorNote", "editorReading", "editorDelete", "editorSave",
   "folderOptions", "settingsDialog", "settingsSyncLine", "settingsSyncDetail", "syncNowButton", "retryFailedButton",
   "diagnoseButton", "fullSyncButton", "diagnosis", "diagnosisText", "diagnosisCopy", "importButton", "importFile",
   "exportHtmlButton", "exportJsonButton", "installSection", "installButton", "settingsAccount", "logoutButton",
   "settingsVersion", "importDialog", "importForm", "importSummary", "importPrefix", "importPrefixField", "importConfirm",
-  "askDialog", "askForm", "askTitle", "askMessage", "askField", "askLabel", "askInput", "askCancel", "askOk", "toasts",
+  "foldersDialog", "foldersSetup", "foldersNotice", "foldersNew", "foldersResetOrder", "foldersHint", "foldersTree", "foldersEmpty",
+  "foldersActions", "foldersPicked",
+  "folderDeleteDialog", "folderDeleteForm", "folderDeleteMessage", "folderDeleteChoices", "folderDeleteLegend",
+  "folderDeleteTarget", "folderDeleteError", "folderDeleteCancel", "folderDeleteOk",
+  "askDialog", "askForm", "askTitle", "askMessage", "askField", "askLabel", "askInput", "askSelectField", "askSelectLabel",
+  "askSelect", "askError", "askCancel", "askOk", "toasts",
 ]) {
   els[id] = $(id);
 }
@@ -60,11 +83,25 @@ const ui = {
   rendered: PAGE,
   list: [],
   all: [],
-  status: { phase: "idle", lastSyncAt: null, waiting: 0, failed: 0, message: "", code: "" },
+  folders: [], // 폴더 줄 전체 (지운 줄 포함)
+  tree: [], // 지금 보이는 폴더 나무
+  flat: [], // 그 나무를 보이는 순서대로 한 줄로 편 것
+  status: { phase: "idle", lastSyncAt: null, waiting: 0, failed: 0, message: "", code: "", missing: [] },
 };
 
 let editing = null; // { id, shown } 고치는 중인 항목과 창을 열 때 보여 준 내용. 새로 추가할 때는 id 가 null
 let pendingImport = null;
+/**
+ * 폴더 관리 창.
+ * selected: 고른 폴더의 경로. notice: 방금 한 일의 알림 { text, kind }.
+ * after: 다음에 그린 뒤 보이게 할 폴더 줄 { path, focus(눌림 자리도 줄지) }.
+ * drawn: 지금 그려져 있는 목록의 요약 (같으면 다시 그리지 않는다).
+ */
+const fm = { selected: null, notice: null, after: null, drawn: "" };
+/** 폴더를 이보다 깊이 넣어도 들여쓰기는 더 늘리지 않는다 (좁은 화면에서 이름이 보이도록). */
+const INDENT_MAX = 6;
+/** 고르는 칸에서 "새 폴더 만들기"를 뜻하는 값. 폴더 경로로는 나올 수 없는 글자다. */
+const NEW_FOLDER = "\u0000new";
 
 // ---------------------------------------------------------------- 작은 도구
 
@@ -72,6 +109,15 @@ function show(view) {
   els.bootView.hidden = view !== "boot";
   els.loginView.hidden = view !== "login";
   els.appView.hidden = view !== "app";
+}
+
+const BOOT_FAILED = "앱을 여는 중에 문제가 생겼습니다. 화면을 새로 고쳐 주세요.";
+
+/** 여는 화면의 글. retry 를 주면 '새로 고침' 단추도 보인다 (누르는 일은 js/boot-guard.js 가 맡는다). */
+function bootMessage(text, { retry = false } = {}) {
+  els.bootText.textContent = text;
+  // 옛 화면 파일과 섞여 받아졌으면 단추가 없을 수 있다.
+  if (els.bootRetry) els.bootRetry.hidden = !retry;
 }
 
 function toast(message, { action = "", onAction = null, duration = 5000 } = {}) {
@@ -94,10 +140,37 @@ function toast(message, { action = "", onAction = null, duration = 5000 } = {}) 
   setTimeout(remove, action ? Math.max(duration, 7000) : duration);
 }
 
+/** 고르는 칸을 채운다. options: [{ value, label }]. value 가 목록에 없으면 첫 번째가 골라진다. */
+function fillSelect(select, options, value = "") {
+  clear(select);
+  for (const option of options) select.append(h("option", { value: option.value, text: option.label }));
+  select.value = value;
+  if (select.value !== value) select.selectedIndex = 0;
+}
+
 /**
- * 확인 창. input 을 주면 글자를 받아 돌려주고(취소는 null), 없으면 true/false 를 돌려준다.
+ * 창이 닫힌 뒤 눌림 자리가 갈 곳을 잃었는가: 아무 데도 없거나, 방금 닫힌 창 안에 남아 있다.
+ * (브라우저는 창을 띄운 단추로 돌려주려 하지만, 그 단추가 사라졌으면 돌려줄 곳이 없다.)
  */
-function ask({ title, message = "", input = null, okText = "확인", danger = false }) {
+function focusLost(closedDialog) {
+  const active = document.activeElement;
+  return !active || active === document.body || closedDialog.contains(active);
+}
+
+function showAskError(message) {
+  els.askError.hidden = !message;
+  els.askError.textContent = message;
+}
+
+/**
+ * 확인 창.
+ * - input 도 select 도 없으면 true/false 를 돌려준다.
+ * - input(글자 칸)만 주면 적은 글자를, select(고르는 칸)만 주면 고른 값을 돌려준다. 취소는 null.
+ * - 둘 다 주면 { input, select } 를 돌려준다. 취소는 null.
+ * run 을 주면 '확인'을 눌렀을 때 그 값으로 일을 시킨다. run 이 까닭(글자)을 돌려주면 창을 닫지 않고
+ * 그 까닭을 보여 준다 (예: 같은 이름의 폴더가 이미 있음). 아무것도 돌려주지 않으면 창을 닫는다.
+ */
+function ask({ title, message = "", input = null, select = null, okText = "확인", danger = false, run = null }) {
   return new Promise((resolve) => {
     els.askTitle.textContent = title;
     els.askMessage.textContent = message;
@@ -107,9 +180,27 @@ function ask({ title, message = "", input = null, okText = "확인", danger = fa
       els.askInput.value = input.value || "";
       els.askInput.placeholder = input.placeholder || "";
     }
+    els.askSelectField.hidden = !select;
+    if (select) {
+      els.askSelectLabel.textContent = select.label;
+      fillSelect(els.askSelect, select.options, select.value ?? "");
+    }
+    showAskError("");
     els.askOk.textContent = okText;
+    els.askOk.disabled = false;
     els.askOk.classList.toggle("danger", danger);
+    const cancelled = input || select ? null : false;
+    const read = () => {
+      if (input && select) return { input: els.askInput.value, select: els.askSelect.value };
+      if (input) return els.askInput.value;
+      if (select) return els.askSelect.value;
+      return true;
+    };
     let settled = false;
+    let working = false;
+    // 이 창을 띄운 단추. 창이 닫히면 눌림 자리를 여기로 돌려준다
+    // (브라우저가 해 주기도 하지만, 해 주지 않는 브라우저에서는 자판으로 하던 일이 끊긴다).
+    const opener = document.activeElement;
     const finish = (value) => {
       if (settled) return;
       settled = true;
@@ -117,14 +208,40 @@ function ask({ title, message = "", input = null, okText = "확인", danger = fa
       els.askCancel.removeEventListener("click", onCancel);
       els.askDialog.removeEventListener("close", onClose);
       if (els.askDialog.open) els.askDialog.close();
+      if (opener?.isConnected && focusLost(els.askDialog)) opener.focus();
       resolve(value);
     };
-    const onSubmit = (event) => {
+    const onSubmit = async (event) => {
       event.preventDefault();
-      finish(input ? els.askInput.value : true);
+      if (working) return;
+      const value = read();
+      if (run) {
+        working = true;
+        els.askOk.disabled = true;
+        let problem = "";
+        try {
+          problem = (await run(value)) || "";
+        } catch (error) {
+          console.error(error);
+          problem = "하지 못했습니다. 잠시 뒤에 다시 해 주세요.";
+        }
+        working = false;
+        els.askOk.disabled = false;
+        if (settled) return;
+        if (problem) {
+          showAskError(problem);
+          if (input) els.askInput.focus();
+          return;
+        }
+      }
+      finish(value);
     };
-    const onCancel = () => finish(input ? null : false);
-    const onClose = () => finish(input ? null : false);
+    const onCancel = () => finish(cancelled);
+    // 창이 닫혔다는 알림은 한 박자 늦게 온다. 그 사이 다음 물음으로 창이 다시 열렸다면
+    // 앞 물음이 닫힌 알림이므로 흘려보낸다 (그러지 않으면 새 물음이 뜨자마자 닫힌다).
+    const onClose = () => {
+      if (!els.askDialog.open) finish(cancelled);
+    };
     els.askForm.addEventListener("submit", onSubmit);
     els.askCancel.addEventListener("click", onCancel);
     els.askDialog.addEventListener("close", onClose);
@@ -132,6 +249,8 @@ function ask({ title, message = "", input = null, okText = "확인", danger = fa
     if (input) {
       els.askInput.focus();
       els.askInput.select();
+    } else if (select) {
+      els.askSelect.focus();
     } else {
       els.askOk.focus();
     }
@@ -364,8 +483,9 @@ function onAuthEvent(event, session) {
 
 async function logout() {
   if (!app) return;
-  const { waiting, failed } = await app.store.countPending();
-  const pending = waiting + failed;
+  // 폴더 목록의 변경도 센다. 서버에 폴더 표가 아직 없어 올라가지 못한 것도 로그아웃하면 사라진다.
+  const [itemCounts, folderCounts] = await Promise.all([app.store.countPending(), app.store.folders.countPending()]);
+  const pending = itemCounts.waiting + itemCounts.failed + folderCounts.waiting + folderCounts.failed;
   const ok = await ask({
     title: "로그아웃",
     message: pending
@@ -381,7 +501,7 @@ async function logout() {
   app.channel?.postMessage({ type: "signed-out" });
   await leaveApp();
   show("boot");
-  els.bootText.textContent = "로그아웃하는 중…";
+  bootMessage("로그아웃하는 중…");
   // 이 기기에서만 로그아웃한다. 다른 기기의 로그인은 그대로 둔다.
   const [sessionGone, lastGone] = await Promise.all([dropLocalSession(), writeLastUser(null)]);
   let storeGone = true;
@@ -406,13 +526,16 @@ function enterApp(user) {
         store = await openStore(user.id);
       } catch (error) {
         show("boot");
-        els.bootText.textContent = "이 브라우저에서는 기기 안 보관소를 열 수 없습니다. 사생활 보호 창이 아닌 일반 창에서 열어 주세요.";
+        bootMessage("이 브라우저에서는 기기 안 보관소를 열 수 없습니다. 사생활 보호 창이 아닌 일반 창에서 열어 주세요.");
         return;
       }
       writeLastUser(user);
       const remote = createRemote(client, { userId: user.id, timeoutMs: config.requestTimeoutMs });
+      const folderRemote = createFolderRemote(client, { userId: user.id, timeoutMs: config.requestTimeoutMs });
       const items = new Map();
       for (const item of await store.all()) items.set(item.id, item);
+      const folders = new Map();
+      for (const folder of await store.folders.all()) folders.set(folder.id, folder);
       const channel = "BroadcastChannel" in window ? new BroadcastChannel(`gaegol-storage:${user.id}`) : null;
       const sync = createSyncController({
         store,
@@ -447,8 +570,26 @@ function enterApp(user) {
           channel?.postMessage({ type: "changed" });
           refresh();
         },
+        // 폴더 목록도 항목 다음에 함께 맞춘다. 서버에 폴더 표가 아직 없으면 이것만 건너뛴다.
+        also: [
+          {
+            name: "folders",
+            store: store.folders,
+            remote: folderRemote,
+            codec: FOLDER_CODEC,
+            // 서버의 폴더 목록을 다 받은 직후에, 항목은 들어 있는데 폴더 목록에는 없는 폴더를 올린다
+            // (옛 판에서 쓰던 폴더가 이렇게 폴더 목록에 들어온다).
+            afterPull: () => adoptFolders(store),
+            onChanged: (changed) => {
+              if (!app) return;
+              for (const folder of changed) app.folders.set(folder.id, folder);
+              channel?.postMessage({ type: "changed" });
+              refresh();
+            },
+          },
+        ],
       });
-      app = { user, store, remote, items, channel, sync };
+      app = { user, store, remote, folderRemote, items, folders, channel, sync };
       if (channel) {
         channel.onmessage = async (event) => {
           if (!app || app.channel !== channel) return;
@@ -457,9 +598,10 @@ function enterApp(user) {
             onSessionGone(user.id);
             return;
           }
-          const all = await app.store.all();
+          const [all, allFolders] = await Promise.all([app.store.all(), app.store.folders.all()]);
           if (!app || app.channel !== channel) return;
           app.items = new Map(all.map((item) => [item.id, item]));
+          app.folders = new Map(allFolders.map((folder) => [folder.id, folder]));
           app.sync.recount();
           refresh();
         };
@@ -484,7 +626,16 @@ async function leaveApp() {
   old.sync.stop();
   old.channel?.close();
   old.store.close();
-  for (const dialog of [els.editorDialog, els.settingsDialog, els.importDialog]) if (dialog.open) dialog.close();
+  for (const dialog of [
+    els.askDialog,
+    els.folderDeleteDialog,
+    els.foldersDialog,
+    els.editorDialog,
+    els.settingsDialog,
+    els.importDialog,
+  ]) {
+    if (dialog.open) dialog.close();
+  }
   closeNav();
   selectWatcher?.destroy();
   selectWatcher = null;
@@ -500,55 +651,67 @@ function resetUi() {
   ui.expanded.clear();
   ui.allTags = false;
   ui.rendered = PAGE;
-  ui.status = { phase: "idle", lastSyncAt: null, waiting: 0, failed: 0, message: "", code: "" };
+  ui.status = { phase: "idle", lastSyncAt: null, waiting: 0, failed: 0, message: "", code: "", missing: [] };
+  fm.selected = null;
+  fm.notice = null;
+  fm.after = null;
   els.searchInput.value = "";
   els.sortSelect.value = "newest";
 }
 
-/** 기기 안 보관소에 적힌 변경을 화면과 다른 창에 알리고, 서버에 올리도록 알린다. */
-function announce(changed) {
-  for (const item of changed) app.items.set(item.id, item);
-  app.channel?.postMessage({ type: "changed" });
+const SAVE_FAILED = "기기에 저장하지 못했습니다. 저장 공간을 확인해 주세요.";
+
+/**
+ * 이 기기에서 한 변경 한 묶음(js/core/store.js 의 applyPlan)을 기기 안 보관소에 적고,
+ * 화면과 다른 창에 알리고, 서버에 올리도록 알린다.
+ * 항목과 폴더 줄을 한 번에 적으므로, 폴더 이름 바꾸기처럼 둘을 함께 고치는 일이 반만 적히지 않는다.
+ * before: 적는 데 성공한 뒤 화면을 다시 그리기 직전에 부른다 (보고 있던 폴더를 새 이름으로 바꿔 둘 때 쓴다).
+ * 돌려주는 값: { items, folders } 실제로 바뀐 것들. 기기에 적지 못했으면 null,
+ *   그 사이 로그아웃했거나 다른 계정으로 바뀌었으면 undefined (이때는 아무 말도 하지 않는다).
+ */
+async function commitPlan(plan, before = null) {
+  const current = app;
+  if (!current) return undefined;
+  let written;
+  try {
+    written = await current.store.applyPlan(plan);
+  } catch (error) {
+    if (app !== current) return undefined;
+    console.error(error);
+    return null;
+  }
+  if (app !== current) return undefined;
+  for (const item of written.items) app.items.set(item.id, item);
+  for (const folder of written.folders) app.folders.set(folder.id, folder);
+  if (before) before(written);
+  if (written.items.length || written.folders.length) {
+    app.channel?.postMessage({ type: "changed" });
+    app.sync.poke();
+  }
   refresh();
-  app.sync.poke();
+  return written;
 }
 
 /** 이 기기에서 새로 만든 항목을 적는다. 적었으면 true. */
 async function commit(items) {
-  const current = app;
-  if (!current || !items.length) return false;
-  let written;
-  try {
-    written = await current.store.putLocal(items);
-  } catch (error) {
-    toast("기기에 저장하지 못했습니다. 저장 공간을 확인해 주세요.");
-    return false;
-  }
-  if (app !== current) return false;
-  announce(written);
-  return true;
+  if (!app || !items.length) return false;
+  const written = await commitPlan({ newItems: items });
+  if (written === null) toast(SAVE_FAILED);
+  return Boolean(written);
 }
 
 /**
  * 있던 항목을 고친다. 화면이 들고 있는 사본이 아니라 기기 안 보관소에 지금 들어 있는 항목에
- * '고칠 칸'만 덧입힌다 (js/core/store.js 의 patchLocal). 화면을 보는 사이 다른 기기의 변경이
- * 들어와 있어도 그것을 옛 내용으로 덮어쓰지 않기 위해서다.
+ * '고칠 칸'만 덧입힌다. 화면을 보는 사이 다른 기기의 변경이 들어와 있어도 그것을 옛 내용으로
+ * 덮어쓰지 않기 위해서다.
  * changes: [{ id, patch }]
  * 돌려주는 값: 실제로 바뀐 항목들. 적지 못했으면 null.
  */
 async function commitPatches(changes) {
-  const current = app;
-  if (!current || !changes.length) return [];
-  let changed;
-  try {
-    changed = await current.store.patchLocal(changes);
-  } catch (error) {
-    toast("기기에 저장하지 못했습니다. 저장 공간을 확인해 주세요.");
-    return null;
-  }
-  if (app !== current) return null;
-  if (changed.length) announce(changed);
-  return changed;
+  if (!app || !changes.length) return [];
+  const written = await commitPlan({ items: changes });
+  if (written === null) toast(SAVE_FAILED);
+  return written ? written.items : null;
 }
 
 function findByUrl(url, exceptId = null) {
@@ -575,7 +738,7 @@ function scopeTitle(scope = ui.scope) {
   if (scope.type === "reading") return "읽을거리";
   if (scope.type === "unfiled") return "폴더 없음";
   if (scope.type === "trash") return "휴지통";
-  if (scope.type === "folder") return scope.path.split("/").join(" / ");
+  if (scope.type === "folder") return folderLabel(scope.path);
   if (scope.type === "tag") return "#" + scope.tag;
   return "전체";
 }
@@ -596,6 +759,15 @@ function setScope(scope) {
 function refresh() {
   if (!app) return;
   ui.all = [...app.items.values()];
+  ui.folders = [...app.folders.values()];
+  ui.tree = buildFolderTree(ui.all, ui.folders);
+  ui.flat = flattenTree(ui.tree);
+  // 보고 있던 폴더가 없어졌으면 (이 기기나 다른 기기에서 지웠거나 이름을 바꿨으면) 전체 보기로 돌아간다.
+  if (ui.scope.type === "folder" && !hasFolder(ui.scope.path)) {
+    ui.scope = { type: "all" };
+    ui.selected.clear();
+    ui.rendered = PAGE;
+  }
   ui.list = filterItems(ui.all, filterOptions());
   const visible = new Set(ui.list.map((item) => item.id));
   for (const id of ui.selected) if (!visible.has(id)) ui.selected.delete(id);
@@ -604,6 +776,41 @@ function refresh() {
   renderList();
   renderBulk();
   renderFolderOptions();
+  renderFolders();
+  syncEditorFolders();
+}
+
+/** 지금 보이는 폴더 가운데 그 경로가 있는가 */
+function hasFolder(path) {
+  return ui.flat.some((row) => row.path === path);
+}
+
+/** 폴더 경로를 사람이 읽기 좋게: "개발/웹" → "개발 / 웹" */
+function folderLabel(path) {
+  return path.split("/").join(" / ");
+}
+
+/** 지금의 항목과 폴더 줄 (폴더 규칙이 계획을 세울 때 본다) */
+function folderState() {
+  return { items: app.items.values(), folders: app.folders.values() };
+}
+
+/**
+ * 폴더를 고르는 칸에 넣을 목록. 맨 앞에 top(예: "폴더 없음", "맨 위")이 오고, 폴더는 화면에 보이는 순서대로 온다.
+ * except: 이 폴더와 그 아래 폴더는 뺀다 (자기 자신 안으로 옮길 수는 없으므로).
+ * keep: 목록에 없더라도 넣어 둘 경로 (지금 골라져 있는 값이 사라지지 않게).
+ */
+function folderChoices({ top, except = null, keep = "", allowNew = false }) {
+  const options = [{ value: "", label: top }];
+  let kept = !keep;
+  for (const row of ui.flat) {
+    if (except && isWithin(row.path, except)) continue;
+    if (row.path === keep) kept = true;
+    options.push({ value: row.path, label: folderLabel(row.path) });
+  }
+  if (!kept) options.push({ value: keep, label: folderLabel(keep) });
+  if (allowNew) options.push({ value: NEW_FOLDER, label: "＋ 새 폴더 만들기…" });
+  return options;
 }
 
 // ---------------------------------------------------------------- 왼쪽 메뉴
@@ -632,7 +839,7 @@ function renderFolderNodes(nodes, depth, container) {
           {
             class: "folder-toggle" + (hasChildren ? "" : " leaf"),
             type: "button",
-            style: { "--depth": depth },
+            style: { "--depth": Math.min(depth, INDENT_MAX) },
             dataset: { toggle: node.path },
             "aria-expanded": hasChildren ? String(expanded) : null,
             "aria-label": `${node.name} 아래 폴더 ${expanded ? "접기" : "펼치기"}`,
@@ -664,9 +871,8 @@ function renderSidebar() {
   }
 
   clear(els.navFolders);
-  const tree = buildFolderTree(ui.all);
-  if (tree.length) renderFolderNodes(tree, 0, els.navFolders);
-  else els.navFolders.append(h("p", { class: "nav-empty", text: "항목에 폴더를 적으면 여기에 나타납니다." }));
+  if (ui.tree.length) renderFolderNodes(ui.tree, 0, els.navFolders);
+  else els.navFolders.append(h("p", { class: "nav-empty", text: "아직 폴더가 없습니다. '관리'에서 만들 수 있습니다." }));
 
   clear(els.navTags);
   const tags = countTags(ui.all);
@@ -760,7 +966,7 @@ function renderHead() {
   const scope = ui.scope;
   els.listTitle.textContent = scopeTitle();
   els.listCount.textContent = `${count(ui.list.length)}개`;
-  els.folderRenameButton.hidden = scope.type !== "folder" || ui.selecting;
+  els.folderManageHere.hidden = scope.type !== "folder" || ui.selecting;
   els.sortSelect.closest(".select").hidden = scope.type === "trash";
   els.selectButton.hidden = ui.list.length === 0 && !ui.selecting;
   els.selectButton.setAttribute("aria-pressed", String(ui.selecting));
@@ -792,7 +998,7 @@ function renderItem(item) {
   const host = displayHost(item.url);
   const title = item.title || displayUrl(item.url);
   const when = inTrash ? `${relativeDay(item.deletedAt)} 지움` : relativeDay(item.createdAt);
-  const meta = [host, item.folder ? item.folder.split("/").join(" / ") : "", when].filter(Boolean).join(" · ");
+  const meta = [host, item.folder ? folderLabel(item.folder) : "", when].filter(Boolean).join(" · ");
 
   const text = h(
     "span",
@@ -1001,18 +1207,22 @@ function renderBulk() {
 async function bulkMove() {
   // 고른 항목의 식별자만 기억한다. 창이 떠 있는 사이 내용이 바뀔 수 있으므로 내용은 적을 때 다시 읽는다.
   const ids = [...ui.selected];
-  const value = await ask({
+  const folder = await pickFolder({
     title: "폴더 이동",
-    message: `${count(ids.length)}개 항목을 옮깁니다. 비워 두면 폴더에서 꺼냅니다.`,
-    input: { label: "옮길 폴더", value: ui.scope.type === "folder" ? ui.scope.path : "", placeholder: "예: 개발/웹" },
+    message: `${count(ids.length)}개 항목을 옮깁니다.`,
+    label: "옮길 폴더",
+    value: ui.scope.type === "folder" ? ui.scope.path : "",
     okText: "옮기기",
   });
-  if (value === null || !app) return;
-  const folder = cleanFolder(value);
+  if (folder === null || !app) return;
   setSelecting(false);
   const changed = await commitPatches(ids.map((id) => ({ id, patch: (now) => (now.folder === folder ? null : { folder }) })));
   if (changed?.length) {
-    toast(folder ? `${count(changed.length)}개를 '${folder}'(으)로 옮겼습니다.` : `${count(changed.length)}개를 폴더에서 꺼냈습니다.`);
+    toast(
+      folder
+        ? `${count(changed.length)}개를 '${folderLabel(folder)}'(으)로 옮겼습니다.`
+        : `${count(changed.length)}개를 폴더에서 꺼냈습니다.`,
+    );
   }
 }
 
@@ -1025,32 +1235,418 @@ async function bulkReading(on) {
   }
 }
 
-async function renameFolder() {
-  if (ui.scope.type !== "folder") return;
-  const from = ui.scope.path;
-  const inside = ui.all.filter((item) => !item.deletedAt && isInFolder(item.folder, from));
-  const value = await ask({
-    title: "폴더 이름 바꾸기",
-    message: `이 폴더와 그 아래에 있는 ${count(inside.length)}개 항목이 함께 옮겨집니다.\n비워 두면 항목을 폴더에서 꺼냅니다.`,
-    input: { label: "새 이름 (빗금 / 으로 단계를 나눕니다)", value: from },
-    okText: "바꾸기",
+// ---------------------------------------------------------------- 폴더 고르기와 만들기
+//
+// 폴더는 사용자가 직접 관리한다. 항목에 폴더 이름을 글자로 적는 대신, 있는 폴더 가운데서 고른다.
+// 폴더를 만들고, 이름을 바꾸고, 옮기고, 지우는 규칙은 js/core/folders.js 에 있다.
+
+const FOLDER_PROBLEMS = {
+  empty: "폴더 이름을 넣어 주세요.",
+  slash: "폴더 이름에는 빗금(/)을 쓸 수 없습니다.",
+  "too-long": `이름이 너무 깁니다. 폴더 이름은 ${FOLDER_NAME_MAX}자, 윗단계까지 합친 길이는 ${LIMITS.folder}자까지입니다.`,
+  exists: "그 자리에 같은 이름의 폴더가 이미 있습니다.",
+  "no-parent": "고른 위치의 폴더가 지금은 없습니다. 창을 닫고 다시 해 주세요.",
+  "no-target": "옮길 폴더가 지금은 없습니다. 창을 닫고 다시 해 주세요.",
+  missing: "이 폴더는 지금 없습니다. 다른 기기에서 지웠거나 이름을 바꿨을 수 있습니다.",
+  "into-itself": "폴더를 자기 자신이나 그 아래 폴더로 옮길 수는 없습니다.",
+};
+
+/** 이름을 같게 바꾸는 것으로는 두 폴더가 합쳐지지 않는다. 합치는 길을 알려 준다. */
+const MERGE_HINT = " 두 폴더를 합치려면, 한쪽을 삭제하면서 '다른 폴더로 옮기기'를 고르세요.";
+
+/**
+ * 하지 못한 까닭을 알리는 글.
+ * merge: 같은 이름이 있을 때 합치는 길을 덧붙인다.
+ * nesting: 이름에 빗금을 넣었을 때, 폴더 안에 폴더를 만드는 길을 덧붙인다 (그 창에서 쓸 수 있는 방법으로).
+ */
+function folderProblem(reason, { merge = false, nesting = "" } = {}) {
+  const text = FOLDER_PROBLEMS[reason] || "하지 못했습니다. 잠시 뒤에 다시 해 주세요.";
+  if (merge && reason === "exists") return text + MERGE_HINT;
+  if (nesting && reason === "slash") return `${text} ${nesting}`;
+  return text;
+}
+
+/** 서버에 폴더 표가 아직 없어, 폴더 목록이 이 기기에만 남아 있는가 */
+function foldersMissing() {
+  return Boolean(ui.status.missing?.includes("folders"));
+}
+
+/**
+ * 새 폴더를 만드는 물음. parent: 처음에 골라 둘 위치 (맨 위면 빈 글자).
+ * 돌려주는 값: 만든 폴더의 경로. 취소했으면 null.
+ */
+async function newFolderFlow({ parent = "" } = {}) {
+  let created = null;
+  const answer = await ask({
+    title: "새 폴더",
+    input: { label: "폴더 이름", placeholder: "예: 개발" },
+    select: { label: "만들 위치", options: folderChoices({ top: "맨 위" }), value: parent },
+    okText: "만들기",
+    run: async ({ input, select }) => {
+      if (!app) return "";
+      const planned = planCreate(folderState(), { parent: select, name: input });
+      if (!planned.ok) {
+        return folderProblem(planned.reason, { nesting: "다른 폴더 안에 만들려면 아래 '만들 위치'에서 그 폴더를 골라 주세요." });
+      }
+      const written = await commitPlan(planned.plan);
+      if (written === null) return SAVE_FAILED;
+      if (written) created = planned.path;
+      return "";
+    },
   });
-  if (value === null || !app) return;
-  const to = cleanFolder(value);
-  if (to === from) return;
-  // 창이 떠 있는 사이 목록이 바뀌었을 수 있으므로 지금 이 폴더에 있는 항목을 다시 고른다.
-  const ids = [...app.items.values()].filter((item) => !item.deletedAt && isInFolder(item.folder, from)).map((item) => item.id);
-  const changed = await commitPatches(
-    ids.map((id) => ({
-      id,
-      patch: (now) => (isInFolder(now.folder, from) ? { folder: [to, now.folder.slice(from.length + 1)].filter(Boolean).join("/") } : null),
-    })),
-  );
-  if (changed === null) return;
-  ui.scope = to ? { type: "folder", path: to } : { type: "all" };
-  ui.expanded.add(to);
-  refresh();
-  if (changed.length) toast(`${count(changed.length)}개 항목의 폴더를 바꿨습니다.`);
+  return answer === null ? null : created;
+}
+
+/**
+ * 폴더를 하나 고르게 한다 ("폴더 없음"도 고를 수 있다). "새 폴더 만들기"를 고르면 이어서 새 폴더를 만든다.
+ * 돌려주는 값: 고른 폴더의 경로 (폴더 없음은 빈 글자). 취소했으면 null.
+ */
+async function pickFolder({ title, message = "", label, value = "", okText = "확인" }) {
+  const picked = await ask({
+    title,
+    message,
+    select: { label, options: folderChoices({ top: "폴더 없음", allowNew: true }), value },
+    okText,
+  });
+  if (picked === null || !app) return null;
+  return picked === NEW_FOLDER ? newFolderFlow() : picked;
+}
+
+// ---------------------------------------------------------------- 폴더 관리 창
+
+// 창의 짜임: 위에 알림, 가운데에 폴더 목록(길면 이 부분만 움직인다), 아래에 고른 폴더로 할 일 단추들.
+// 단추를 폴더 줄 옆이 아니라 창 아래쪽에 둔 까닭: '위로'를 누르면 폴더 줄이 움직이는데, 단추까지
+// 따라 움직이면 같은 자리를 이어 누를 때 엉뚱한 것이 눌린다.
+
+function openFolders({ select = null } = {}) {
+  if (!app) return;
+  closeNav();
+  fm.selected = select && hasFolder(select) ? select : null;
+  fm.notice = null;
+  fm.after = fm.selected ? { path: fm.selected, focus: true } : null;
+  fm.drawn = "";
+  if (!els.foldersDialog.open) els.foldersDialog.showModal();
+  renderFolders();
+}
+
+/** 폴더 관리 창 위에 다른 창(물음 창, 삭제 창)이 떠 있는가 */
+function foldersCovered() {
+  return els.askDialog.open || els.folderDeleteDialog.open;
+}
+
+function folderRow(path) {
+  return [...els.foldersTree.children].find((node) => node.dataset.path === path) || null;
+}
+
+function folderAction(act) {
+  return els.foldersActions.querySelector(`[data-act="${act}"]`);
+}
+
+function renderFolders() {
+  if (!els.foldersDialog.open) return;
+  if (fm.selected && !hasFolder(fm.selected)) fm.selected = null;
+  els.foldersSetup.hidden = !foldersMissing();
+  els.foldersHint.hidden = ui.flat.length === 0;
+  els.foldersEmpty.hidden = ui.flat.length > 0;
+
+  const live = liveFolders(ui.folders);
+  let ordered = false;
+  for (const folder of live.values()) if (folder.sortOrder !== null) ordered = true;
+  // 사라질 단추에 눌림 자리가 있으면 먼저 옮겨 둔다 (그러지 않으면 자리를 잃는다).
+  if (!ordered && document.activeElement === els.foldersResetOrder) els.foldersNew.focus();
+  els.foldersResetOrder.hidden = !ordered;
+
+  // 목록. 보이는 내용이 그대로면 다시 그리지 않는다: 다른 기기와 맞출 때마다 다시 그리면
+  // 누르고 있던 줄이 바뀌고 눌림 자리도 사라진다.
+  const rows = ui.flat.map((row) => ({ ...row, problem: live.get(row.path)?.syncError || "" }));
+  const drawn = JSON.stringify([fm.selected, rows.map((row) => [row.path, row.total, row.problem])]);
+  if (drawn !== fm.drawn) {
+    fm.drawn = drawn;
+    const fragment = document.createDocumentFragment();
+    for (const row of rows) {
+      const selected = fm.selected === row.path;
+      const depth = Math.min(row.depth, INDENT_MAX);
+      fragment.append(
+        h(
+          "li",
+          { class: selected ? "fm-item selected" : "fm-item", dataset: { path: row.path } },
+          h(
+            "button",
+            { class: "fm-row", type: "button", style: { "--depth": depth }, "aria-pressed": String(selected) },
+            icon("folder"),
+            h("span", { class: "fm-name", text: row.name }),
+            h("span", { class: "fm-count", text: row.total ? `항목 ${count(row.total)}` : "비어 있음" }),
+          ),
+          row.problem ? h("p", { class: "fm-problem", style: { "--depth": depth }, text: `서버에 올리지 못했습니다: ${row.problem}` }) : null,
+        ),
+      );
+    }
+    // 눌림 자리가 목록 안에 있었다면, 다시 그린 뒤 같은 폴더의 줄에 돌려준다.
+    const held = els.foldersTree.contains(document.activeElement) ? document.activeElement.closest(".fm-item")?.dataset.path : null;
+    els.foldersTree.replaceChildren(fragment);
+    if (held != null) folderRow(held)?.querySelector(".fm-row").focus({ preventScroll: true });
+  }
+
+  // 아래쪽 단추들
+  const picked = fm.selected;
+  if (!picked && els.foldersActions.contains(document.activeElement)) els.foldersNew.focus();
+  els.foldersActions.hidden = !picked;
+  if (picked) {
+    els.foldersPicked.textContent = `고른 폴더: ${folderLabel(picked)}`;
+    const siblings = ui.flat.filter((row) => parentOf(row.path) === parentOf(picked));
+    const index = siblings.findIndex((row) => row.path === picked);
+    const ends = { up: index <= 0, down: index === siblings.length - 1 };
+    for (const act of ["up", "down"]) {
+      const button = folderAction(act);
+      if (ends[act] && document.activeElement === button) {
+        // 맨 위(맨 아래)에 닿아 단추가 꺼진다. 눌림 자리를 반대쪽 단추나 그 폴더 줄로 옮긴다.
+        const other = act === "up" ? "down" : "up";
+        (ends[other] ? folderRow(picked)?.querySelector(".fm-row") : folderAction(other))?.focus({ preventScroll: true });
+      }
+      button.disabled = ends[act];
+    }
+  }
+
+  // 다른 창이 위에 떠 있는 동안에는 알림과 눌림 자리를 건드리지 않는다. 그 창이 닫힌 뒤에 다시 부른다.
+  if (foldersCovered()) return;
+  els.foldersNotice.hidden = !fm.notice;
+  els.foldersNotice.textContent = fm.notice?.text || "";
+  els.foldersNotice.className = fm.notice?.kind ? `notice ${fm.notice.kind}` : "notice";
+  if (fm.after) {
+    const { path, focus } = fm.after;
+    fm.after = null;
+    const item = folderRow(path);
+    if (item) {
+      if (focus) item.querySelector(".fm-row").focus({ preventScroll: true });
+      item.scrollIntoView({ block: "nearest" });
+    }
+  }
+}
+
+/** 폴더 줄을 누르면 그 폴더를 고른다 (다시 누르면 고르기를 푼다). */
+function onFoldersClick(event) {
+  if (!app) return;
+  const item = event.target.closest(".fm-row")?.closest(".fm-item");
+  if (!item) return;
+  const path = item.dataset.path;
+  fm.selected = fm.selected === path ? null : path;
+  fm.after = { path, focus: true };
+  renderFolders();
+}
+
+/** 아래쪽 단추: 고른 폴더에 그 일을 한다. */
+function onFolderAction(event) {
+  if (!app) return;
+  const act = event.target.closest("button")?.dataset.act;
+  const path = fm.selected;
+  if (!act || !path) return;
+  if (act === "rename") renameFolderFlow(path);
+  else if (act === "move") moveFolderFlow(path);
+  else if (act === "child") addFolderFlow(path);
+  else if (act === "up") reorderFolder(path, -1);
+  else if (act === "down") reorderFolder(path, 1);
+  else if (act === "delete") deleteFolderFlow(path);
+}
+
+/**
+ * 폴더 from 이 to 로 바뀌었다 (이름을 바꿨거나 옮겼다).
+ * 보고 있던 곳, 펼쳐 둔 곳, 관리 창에서 골라 둔 곳이 그 폴더나 그 아래였다면 새 자리로 따라간다.
+ */
+function followFolder(from, to) {
+  const moved = (path) => to + path.slice(from.length);
+  if (ui.scope.type === "folder" && isWithin(ui.scope.path, from)) {
+    ui.scope = { type: "folder", path: moved(ui.scope.path) };
+    // 옮겨 간 자리가 왼쪽 메뉴에서도 보이도록 윗단계를 펼쳐 둔다.
+    for (let up = parentOf(ui.scope.path); up; up = parentOf(up)) ui.expanded.add(up);
+  }
+  for (const path of [...ui.expanded]) {
+    if (!isWithin(path, from)) continue;
+    ui.expanded.delete(path);
+    ui.expanded.add(moved(path));
+  }
+  if (fm.selected && isWithin(fm.selected, from)) fm.selected = moved(fm.selected);
+}
+
+function folderFailed(text) {
+  fm.notice = { text, kind: "problem" };
+  renderFolders();
+}
+
+async function addFolderFlow(parent = "") {
+  const path = await newFolderFlow({ parent });
+  if (path === null || !app) return;
+  fm.selected = path;
+  fm.notice = { text: `'${folderLabel(path)}' 폴더를 만들었습니다.` };
+  fm.after = { path, focus: false };
+  renderFolders();
+}
+
+async function renameFolderFlow(path) {
+  await ask({
+    title: "폴더 이름 바꾸기",
+    message: `'${folderLabel(path)}' 폴더의 이름을 바꿉니다.\n안에 있는 항목과 아래 폴더는 그대로 따라갑니다.`,
+    input: { label: "새 이름", value: nameOf(path) },
+    okText: "바꾸기",
+    run: async (name) => {
+      if (!app) return "";
+      const planned = planRename(folderState(), { path, name });
+      if (!planned.ok) {
+        return folderProblem(planned.reason, { merge: true, nesting: "다른 폴더 안으로 넣으려면 '옮기기'를 눌러 주세요." });
+      }
+      if (planned.unchanged) return "";
+      const written = await commitPlan(planned.plan, () => {
+        followFolder(path, planned.path);
+        fm.selected = planned.path;
+        fm.notice = { text: `'${nameOf(path)}' 폴더의 이름을 '${nameOf(planned.path)}'(으)로 바꿨습니다.` };
+        fm.after = { path: planned.path, focus: false };
+      });
+      return written === null ? SAVE_FAILED : "";
+    },
+  });
+  // 물음 창이 닫혔으니, 미뤄 둔 알림을 보이고 그 폴더 줄이 보이게 한다.
+  renderFolders();
+}
+
+async function moveFolderFlow(path) {
+  await ask({
+    title: "폴더 옮기기",
+    message: `'${folderLabel(path)}' 폴더를 다른 폴더 아래로 옮기거나 맨 위로 꺼냅니다.\n안에 있는 항목과 아래 폴더도 함께 옮겨집니다.`,
+    select: { label: "옮길 위치", options: folderChoices({ top: "맨 위", except: path }), value: parentOf(path) },
+    okText: "옮기기",
+    run: async (parent) => {
+      if (!app) return "";
+      const planned = planMove(folderState(), { path, parent });
+      if (!planned.ok) return folderProblem(planned.reason, { merge: true });
+      if (planned.unchanged) return "";
+      const written = await commitPlan(planned.plan, () => {
+        followFolder(path, planned.path);
+        fm.selected = planned.path;
+        fm.notice = {
+          text: parent
+            ? `'${nameOf(path)}' 폴더를 '${folderLabel(parent)}' 아래로 옮겼습니다.`
+            : `'${nameOf(path)}' 폴더를 맨 위로 옮겼습니다.`,
+        };
+        fm.after = { path: planned.path, focus: false };
+      });
+      return written === null ? SAVE_FAILED : "";
+    },
+  });
+  renderFolders();
+}
+
+async function reorderFolder(path, direction) {
+  if (!app) return;
+  const planned = planReorder(folderState(), { path, direction });
+  if (!planned.ok) {
+    folderFailed(folderProblem(planned.reason));
+    return;
+  }
+  if (planned.unchanged) return;
+  const written = await commitPlan(planned.plan, () => {
+    // 잘 됐다는 알림은 따로 띄우지 않는다 (줄이 움직인 것이 보인다). 앞서 뜬 문제 알림만 지운다.
+    if (fm.notice?.kind === "problem") fm.notice = null;
+    fm.after = { path, focus: false };
+  });
+  if (written === null) folderFailed(SAVE_FAILED);
+}
+
+async function resetFolderOrder() {
+  const ok = await ask({
+    title: "가나다순으로 정렬",
+    message: "직접 정한 폴더 순서를 모두 지우고 가나다순으로 되돌립니다.",
+    okText: "되돌리기",
+  });
+  if (!ok || !app) return;
+  const written = await commitPlan(planResetOrder(folderState()), () => {
+    fm.notice = { text: "폴더를 가나다순으로 되돌렸습니다." };
+    if (fm.selected) fm.after = { path: fm.selected, focus: false };
+  });
+  if (written === null) folderFailed(SAVE_FAILED);
+}
+
+let deleting = null; // 지우려는 폴더 { path, items(창을 열 때 안에 있던 항목 수) }
+
+function showDeleteError(message) {
+  els.folderDeleteError.hidden = !message;
+  els.folderDeleteError.textContent = message;
+}
+
+function deleteMode() {
+  return els.folderDeleteForm.elements.folderDeleteMode.value;
+}
+
+function deleteFolderFlow(path) {
+  if (!app) return;
+  const preview = planDelete(folderState(), { path, mode: "trash" });
+  if (!preview.ok) {
+    folderFailed(folderProblem(preview.reason));
+    return;
+  }
+  deleting = { path, items: preview.items };
+  const lines = [`'${folderLabel(path)}' 폴더를 삭제합니다.`];
+  if (preview.folders) lines.push(`아래 폴더 ${count(preview.folders)}개도 함께 삭제됩니다.`);
+  if (!preview.items) lines.push("안에 든 항목이 없어, 폴더만 사라집니다.");
+  els.folderDeleteMessage.textContent = lines.join("\n");
+  els.folderDeleteChoices.hidden = preview.items === 0;
+  els.folderDeleteLegend.textContent = `안에 있는 항목 ${count(preview.items)}개는 어떻게 할까요?`;
+  fillSelect(els.folderDeleteTarget, folderChoices({ top: "폴더 없음", except: path }), parentOf(path));
+  for (const radio of els.folderDeleteForm.elements.folderDeleteMode) radio.checked = radio.value === "move";
+  els.folderDeleteTarget.disabled = false;
+  els.folderDeleteOk.disabled = false;
+  showDeleteError("");
+  els.folderDeleteDialog.showModal();
+  // 되돌리기 번거로운 일이므로, 엔터를 잘못 눌러도 지워지지 않게 '취소'에 눌림 자리를 둔다.
+  els.folderDeleteCancel.focus();
+}
+
+async function onFolderDeleteSubmit(event) {
+  event.preventDefault();
+  if (!app || !deleting) return;
+  const { path } = deleting;
+  const asked = deleting.items > 0;
+  const mode = asked ? deleteMode() : "move";
+  const target = asked && mode === "move" ? els.folderDeleteTarget.value : "";
+  const planned = planDelete(folderState(), { path, mode, target });
+  if (!planned.ok) {
+    showDeleteError(folderProblem(planned.reason));
+    return;
+  }
+  if (!asked && planned.items > 0) {
+    // 창을 열어 둔 사이 이 폴더에 항목이 들어왔다. 묻지 않고 옮기지 않는다.
+    deleting.items = planned.items;
+    els.folderDeleteChoices.hidden = false;
+    els.folderDeleteLegend.textContent = `안에 있는 항목 ${count(planned.items)}개는 어떻게 할까요?`;
+    showDeleteError("그 사이 이 폴더에 항목이 들어왔습니다. 어떻게 할지 고른 뒤 다시 눌러 주세요.");
+    return;
+  }
+  els.folderDeleteOk.disabled = true;
+  const written = await commitPlan(planned.plan, (done) => {
+    const n = done.items.length;
+    let text = `'${folderLabel(path)}' 폴더를 삭제했습니다.`;
+    if (n && mode === "trash") text += ` 항목 ${count(n)}개는 휴지통으로 보냈습니다.`;
+    else if (n && target) text += ` 항목 ${count(n)}개는 '${folderLabel(target)}'(으)로 옮겼습니다.`;
+    else if (n) text += ` 항목 ${count(n)}개는 폴더에서 꺼냈습니다.`;
+    fm.notice = { text };
+    fm.selected = null;
+  });
+  els.folderDeleteOk.disabled = false;
+  if (written === null) {
+    showDeleteError(SAVE_FAILED);
+    return;
+  }
+  if (els.folderDeleteDialog.open) els.folderDeleteDialog.close();
+  if (els.foldersDialog.open) {
+    // 지운 폴더의 단추들은 사라졌다. 눌림 자리를 '새 폴더'에 두고, 미뤄 둔 알림을 보인다.
+    els.foldersNew.focus();
+    renderFolders();
+  }
+}
+
+/** 폴더 관리 창이 닫혔는데 돌아갈 단추가 사라졌으면 (보던 폴더를 지운 경우 등) 눌림 자리를 보이는 단추에 둔다. */
+function onFoldersClosed() {
+  if (!app || !focusLost(els.foldersDialog)) return;
+  const narrow = getComputedStyle(els.navToggle).display !== "none";
+  (narrow ? els.navToggle : els.folderManageButton).focus();
 }
 
 // ---------------------------------------------------------------- 추가·고치기 창
@@ -1100,6 +1696,29 @@ function tidyFields(fields) {
   };
 }
 
+let editorFolderList = ""; // 편집 창의 폴더 고르는 칸에 지금 들어 있는 목록 (같으면 다시 채우지 않는다)
+
+/**
+ * 편집 창의 폴더 고르는 칸을 지금의 폴더 목록으로 채우고 value 를 고른다.
+ * 목록이 그대로면 건드리지 않는다 (고르는 중에 목록이 닫히지 않도록).
+ * value 가 목록에 없는 폴더여도 그 값은 남겨 둔다 (저장할 때 폴더가 슬쩍 바뀌지 않도록).
+ */
+function fillEditorFolders(value) {
+  const options = folderChoices({ top: "폴더 없음", keep: value });
+  const list = JSON.stringify(options);
+  if (list !== editorFolderList) {
+    fillSelect(els.editorFolder, options, value);
+    editorFolderList = list;
+  } else {
+    els.editorFolder.value = value;
+  }
+}
+
+/** 폴더 목록이 바뀌었을 때, 열려 있는 편집 창의 폴더 고르는 칸도 맞춘다 */
+function syncEditorFolders() {
+  if (els.editorDialog.open) fillEditorFolders(els.editorFolder.value);
+}
+
 function openEditor({ item = null, draft = null, notice = "" }) {
   if (!app) return;
   editing = { id: item ? item.id : null, shown: null };
@@ -1117,7 +1736,7 @@ function openEditor({ item = null, draft = null, notice = "" }) {
   els.editorNotice.textContent = notice;
   els.editorUrl.value = source.url;
   els.editorItemTitle.value = source.title;
-  els.editorFolder.value = source.folder;
+  fillEditorFolders(source.folder);
   els.editorTags.value = source.tags.join(", ");
   els.editorNote.value = source.note;
   els.editorReading.checked = Boolean(source.isReading);
@@ -1241,12 +1860,21 @@ function renderStatus() {
     };
   } else if (status.failed) {
     banner = {
-      title: `서버에 올리지 못한 항목이 ${count(status.failed)}개 있습니다`,
-      body: "해당 항목에 이유가 표시됩니다. 내용을 고치면 다시 올라갑니다.",
+      title: `서버에 올리지 못한 변경이 ${count(status.failed)}건 있습니다`,
+      body: "해당 항목에 이유가 표시됩니다 (폴더는 폴더 관리 창에 표시됩니다). 내용을 고치면 다시 올라갑니다.",
       action: "다시 올리기",
       run: () => app?.sync.request({ includeFailed: true }),
     };
+  } else if (foldersMissing()) {
+    // 옛 준비 SQL 만 실행한 상태다. 즐겨찾기는 평소대로 맞춰지고, 폴더 목록만 기다린다.
+    banner = {
+      title: "폴더 목록을 다른 기기와 맞추려면 준비가 한 번 더 필요합니다",
+      body: "Supabase 에서 준비 SQL 을 한 번 더 실행해 주세요. 그때까지 폴더 목록과 순서는 이 기기에만 저장됩니다. 즐겨찾기는 평소대로 맞춰집니다.",
+      action: "다시 확인",
+      run: () => app?.sync.request(),
+    };
   }
+  els.foldersSetup.hidden = !foldersMissing();
   els.banner.hidden = !banner;
   if (banner) {
     els.banner.append(
@@ -1267,6 +1895,7 @@ function renderSettingsSync() {
   if (status.waiting) parts.push(`올릴 것 ${count(status.waiting)}건`);
   if (status.failed) parts.push(`올리지 못한 것 ${count(status.failed)}건`);
   if (status.phase === "error" || status.phase === "setup") parts.push([status.message, status.code].filter(Boolean).join(" "));
+  if (foldersMissing()) parts.push("폴더 목록은 이 기기에만 저장 중 (준비 SQL 을 한 번 더 실행해야 함)");
   els.settingsSyncDetail.textContent = parts.join(" · ");
   els.settingsSyncDetail.hidden = !parts.length;
   els.retryFailedButton.hidden = !status.failed;
@@ -1293,28 +1922,48 @@ async function diagnose() {
   if (session) lines.push("로그인: 정상");
   else lines.push(failed ? "로그인: 확인하지 못함 (서버에 연결되지 않음)" : "로그인: 풀려 있음");
 
-  if (!app) return;
-  try {
-    await app.remote.probe();
-    lines.push("서버의 표: 정상");
-  } catch (error) {
-    const kinds = {
-      network: "연결하지 못함",
-      auth: "로그인이 필요함",
-      setup: "표가 아직 없음 (준비 SQL 을 실행해야 함)",
-      permission: "권한 없음 (준비 SQL 이 끝까지 실행되지 않았을 수 있음)",
-    };
-    const detail = error instanceof RemoteError ? [error.status || "", error.code].filter(Boolean).join(" ") : String(error?.message || "");
-    lines.push(`서버의 표: ${kinds[error?.kind] || "문제 있음"}${detail ? ` (${detail})` : ""}`);
-  }
+  // 서버의 표 두 개(즐겨찾기, 폴더 목록)에 닿는지 본다.
+  const probe = async (label, remote, setupText) => {
+    try {
+      await remote.probe();
+      lines.push(`${label}: 정상`);
+    } catch (error) {
+      const kinds = {
+        network: "연결하지 못함",
+        auth: "로그인이 필요함",
+        setup: setupText,
+        permission: "권한 없음 (준비 SQL 이 끝까지 실행되지 않았을 수 있음)",
+      };
+      const detail = error instanceof RemoteError ? [error.status || "", error.code].filter(Boolean).join(" ") : String(error?.message || "");
+      lines.push(`${label}: ${kinds[error?.kind] || "문제 있음"}${detail ? ` (${detail})` : ""}`);
+    }
+  };
+  const current = app;
+  if (!current) return;
+  await probe("서버의 표", current.remote, "표가 아직 없음 (준비 SQL 을 실행해야 함)");
+  await probe("서버의 폴더 표", current.folderRemote, "표가 아직 없음 (준비 SQL 을 한 번 더 실행해야 함)");
 
-  if (!app) return;
-  const all = [...app.items.values()];
+  // 점검하는 사이 로그아웃했으면 그만둔다 (닫힌 보관소는 읽을 수 없다).
+  if (app !== current) return;
+  let pending;
+  let folderPending;
+  let last;
+  try {
+    [pending, folderPending, last] = await Promise.all([
+      current.store.countPending(),
+      current.store.folders.countPending(),
+      current.store.getMeta("lastSyncAt"),
+    ]);
+  } catch {
+    return;
+  }
+  if (app !== current) return;
+  const all = [...current.items.values()];
   const live = all.filter((item) => !item.deletedAt).length;
-  const pending = await app.store.countPending();
   lines.push(`이 기기의 항목: ${count(live)}개 (지운 것 ${count(all.length - live)}개)`);
   lines.push(`올릴 것: ${count(pending.waiting)}건, 올리지 못한 것: ${count(pending.failed)}건`);
-  const last = await app.store.getMeta("lastSyncAt");
+  lines.push(`이 기기의 폴더: ${count(ui.flat.length)}개`);
+  lines.push(`폴더 목록에서 올릴 것: ${count(folderPending.waiting)}건, 올리지 못한 것: ${count(folderPending.failed)}건`);
   lines.push(`마지막으로 맞춘 때: ${last ? new Date(last).toLocaleString("ko-KR") : "없음"}`);
   if (ui.status.message) lines.push(`마지막 문제: ${ui.status.message} ${ui.status.code}`.trim());
   lines.push(`브라우저: ${navigator.userAgent}`);
@@ -1333,9 +1982,10 @@ function openSettings() {
   renderSettingsSync();
 }
 
+/** 가져오기 창의 '넣을 폴더' 칸이 있는 폴더를 제안하도록 한다 */
 function renderFolderOptions() {
   clear(els.folderOptions);
-  for (const path of listFolders(ui.all)) els.folderOptions.append(h("option", { value: path }));
+  for (const row of ui.flat) els.folderOptions.append(h("option", { value: row.path }));
 }
 
 // ---------------------------------------------------------------- 가져오기·내보내기
@@ -1366,6 +2016,7 @@ async function onImportFile() {
   }
 
   let entries = [];
+  let folders = []; // 백업 파일에 적힌 폴더 목록 (빈 폴더와 순서를 되살리는 데 쓴다)
   let kind = "html";
   const looksJson = /\.json$/i.test(file.name) || /^\s*\{/.test(text);
   if (looksJson) {
@@ -1376,16 +2027,18 @@ async function onImportFile() {
     }
     kind = "backup";
     entries = parsed.entries.filter((entry) => !entry.deletedAt);
+    folders = parsed.folders;
   } else {
     entries = parseBookmarksHtml(text).entries;
   }
-  if (!entries.length) {
+  const newFolders = countNewFolders(folders);
+  if (!entries.length && !newFolders) {
     toast("이 파일에서 즐겨찾기를 찾지 못했습니다.");
     return;
   }
 
   const plan = planImport(ui.all, entries, {});
-  pendingImport = { kind, entries };
+  pendingImport = { kind, entries, folders };
   clear(els.importSummary);
   const row = (label, value, strong = false) => [
     h("dt", { class: strong ? "strong" : "", text: label }),
@@ -1397,28 +2050,42 @@ async function onImportFile() {
     ...row("이미 있는 주소 (넣지 않음)", plan.duplicates),
     ...row("웹 주소가 아닌 것 (넣지 않음)", plan.invalid),
   );
+  if (newFolders) els.importSummary.append(...row("되살릴 폴더", newFolders));
   els.importPrefix.value = "";
   els.importPrefixField.hidden = kind === "backup";
-  els.importConfirm.disabled = plan.items.length === 0;
+  els.importConfirm.disabled = plan.items.length === 0 && newFolders === 0;
   els.importDialog.showModal();
+}
+
+/** 백업 파일의 폴더 목록 가운데 지금은 없는 폴더의 수 */
+function countNewFolders(folders) {
+  return folders.filter((folder) => !hasFolder(folder.path)).length;
 }
 
 async function onImportConfirm(event) {
   event.preventDefault();
   if (!app || !pendingImport) return;
-  const { kind, entries } = pendingImport;
+  const { kind, entries, folders } = pendingImport;
   const plan = planImport(ui.all, entries, {
     prefix: kind === "backup" ? "" : cleanFolder(els.importPrefix.value),
     source: kind === "backup" ? "backup" : "import",
   });
-  els.importConfirm.disabled = true;
-  const saved = await commit(plan.items);
-  els.importConfirm.disabled = false;
-  if (!saved && plan.items.length) return;
+  // 항목을 넣으면 그 폴더는 저절로 폴더 목록에 들어간다. 백업 파일이면 빈 폴더와 폴더 순서도 되살린다.
+  const restore = planRestore(folderState(), folders).folders;
+  const newFolders = countNewFolders(folders);
+  if (plan.items.length || restore.length) {
+    els.importConfirm.disabled = true;
+    const written = await commitPlan({ newItems: plan.items, folders: restore });
+    els.importConfirm.disabled = false;
+    if (written === null) toast(SAVE_FAILED);
+    if (!written) return;
+  }
   pendingImport = null;
   els.importDialog.close();
   if (els.settingsDialog.open) els.settingsDialog.close();
-  toast(`${count(plan.items.length)}개를 가져왔습니다.`);
+  if (!newFolders) toast(`${count(plan.items.length)}개를 가져왔습니다.`);
+  else if (!plan.items.length) toast(`폴더 ${count(newFolders)}개를 되살렸습니다.`);
+  else toast(`${count(plan.items.length)}개를 가져오고, 폴더 ${count(newFolders)}개를 되살렸습니다.`);
 }
 
 function download(filename, text, type) {
@@ -1433,17 +2100,22 @@ function download(filename, text, type) {
 function exportFile(kind) {
   if (!app) return;
   const live = filterItems(ui.all, { view: "all", sort: "newest" });
-  if (!live.length) {
+  // 빈 폴더만 있어도 내보낼 것이 있다 (폴더 목록과 순서가 파일에 들어간다).
+  if (!live.length && !ui.flat.length) {
     toast("내보낼 항목이 없습니다.");
     return;
   }
   const day = new Date().toLocaleDateString("sv-SE");
   if (kind === "html") {
-    download(`gaegol-storage-${day}.html`, buildBookmarksHtml(live), "text/html;charset=utf-8");
+    // 폴더는 화면에 보이는 순서대로, 빈 폴더까지 적는다.
+    const order = ui.flat.map((row) => row.path);
+    download(`gaegol-storage-${day}.html`, buildBookmarksHtml(live, order), "text/html;charset=utf-8");
   } else {
-    download(`gaegol-storage-${day}.json`, JSON.stringify(buildBackup(live), null, 2), "application/json;charset=utf-8");
+    const backup = buildBackup(live, Date.now(), ui.folders);
+    download(`gaegol-storage-${day}.json`, JSON.stringify(backup, null, 2), "application/json;charset=utf-8");
   }
-  toast(`${count(live.length)}개를 파일로 내보냈습니다.`);
+  // 항목 없이 빈 폴더만 있을 때 "0개를 내보냈습니다"라고 하면 실패한 것처럼 읽힌다.
+  toast(live.length ? `${count(live.length)}개를 파일로 내보냈습니다.` : `폴더 ${count(ui.flat.length)}개를 파일로 내보냈습니다.`);
 }
 
 // ---------------------------------------------------------------- 단추와 입력 연결
@@ -1477,8 +2149,35 @@ function bindEvents() {
     refresh();
   });
   els.selectButton.addEventListener("click", () => setSelecting(!ui.selecting));
-  els.folderRenameButton.addEventListener("click", renameFolder);
   els.list.addEventListener("click", onListClick);
+
+  // 폴더 관리 창
+  els.folderManageButton.addEventListener("click", () => openFolders());
+  els.folderManageHere.addEventListener("click", () => openFolders({ select: ui.scope.type === "folder" ? ui.scope.path : null }));
+  els.foldersNew.addEventListener("click", () => addFolderFlow(""));
+  els.foldersResetOrder.addEventListener("click", resetFolderOrder);
+  els.foldersTree.addEventListener("click", onFoldersClick);
+  els.foldersActions.addEventListener("click", onFolderAction);
+  els.foldersDialog.addEventListener("close", onFoldersClosed);
+  els.folderDeleteForm.addEventListener("submit", onFolderDeleteSubmit);
+  els.folderDeleteCancel.addEventListener("click", () => els.folderDeleteDialog.close());
+  els.folderDeleteDialog.addEventListener("close", () => {
+    deleting = null;
+    // 눌림 자리를 돌려주지 않는 브라우저에서도 하던 자리로 돌아가게 한다.
+    if (!els.foldersDialog.open) return;
+    if (focusLost(els.folderDeleteDialog)) (fm.selected ? folderAction("delete") : els.foldersNew).focus();
+    // 이 창이 떠 있는 동안 미뤄 둔 것(알림, 보이게 할 줄)을 마저 한다.
+    renderFolders();
+  });
+  for (const radio of els.folderDeleteForm.elements.folderDeleteMode) {
+    radio.addEventListener("change", () => {
+      els.folderDeleteTarget.disabled = deleteMode() !== "move";
+    });
+  }
+  els.editorNewFolder.addEventListener("click", async () => {
+    const path = await newFolderFlow();
+    if (path !== null && els.editorDialog.open) fillEditorFolders(path);
+  });
   window.addEventListener("scroll", fillViewport, { passive: true });
   window.addEventListener("resize", fillViewport, { passive: true });
 
@@ -1565,10 +2264,12 @@ function bindEvents() {
   for (const button of document.querySelectorAll("[data-close]")) {
     button.addEventListener("click", () => button.closest("dialog").close());
   }
-  // 설정 창은 바깥을 눌러도 닫힌다. 내용을 적는 창은 실수로 닫히지 않게 그대로 둔다.
-  els.settingsDialog.addEventListener("click", (event) => {
-    if (event.target === els.settingsDialog) els.settingsDialog.close();
-  });
+  // 설정 창과 폴더 관리 창은 바깥을 눌러도 닫힌다. 내용을 적는 창은 실수로 닫히지 않게 그대로 둔다.
+  for (const dialog of [els.settingsDialog, els.foldersDialog]) {
+    dialog.addEventListener("click", (event) => {
+      if (event.target === dialog) dialog.close();
+    });
+  }
 
   document.addEventListener("keydown", (event) => {
     if (!app || event.defaultPrevented) return;
@@ -1603,10 +2304,13 @@ async function boot() {
   captureIncoming();
   initTheme();
   bindEvents();
+  // 여기까지 왔으면 화면 파일과 코드가 서로 맞는다. 이 표시가 없으면 js/boot-guard.js 가 '새로 고침' 안내를 띄운다.
+  document.documentElement.dataset.app = "started";
+  bootMessage("여는 중…");
   registerServiceWorker();
 
   if (!config.supabaseUrl || !config.supabaseAnonKey || typeof window.supabase?.createClient !== "function") {
-    els.bootText.textContent = "앱 설정을 읽지 못했습니다. 화면을 새로 고쳐 주세요.";
+    bootMessage("앱 설정을 읽지 못했습니다. 화면을 새로 고쳐 주세요.", { retry: true });
     return;
   }
   client = window.supabase.createClient(config.supabaseUrl, config.supabaseAnonKey, {
@@ -1633,4 +2337,9 @@ async function boot() {
   }
 }
 
-boot();
+boot().catch((error) => {
+  console.error(error);
+  // 시작하다가 멈췄다 (예: 새 판으로 바뀌는 중에 옛 화면 파일과 새 코드가 섞여 받아졌다).
+  // '여는 중…'에 머물지 않게 알린다.
+  if (els.bootView && !els.bootView.hidden) bootMessage(BOOT_FAILED, { retry: true });
+});

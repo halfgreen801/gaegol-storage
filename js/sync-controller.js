@@ -55,6 +55,13 @@ function settleWithin(work, ms) {
  *   lastSyncAt: 마지막으로 맞춘 때 (ISO 글자) 또는 null
  *   waiting / failed: 아직 올리지 못한 항목 수 / 서버가 거절한 항목 수
  *   message / code: 문제가 있을 때의 설명
+ *   missing: 서버에 표가 아직 없어 맞추지 못한 '함께 맞출 것'의 이름들 (예: ['folders'])
+ *
+ * also: 항목 다음에 함께 맞출 것들 (폴더 목록). [{ name, store, remote, codec, afterPull, onChanged }]
+ *   store·remote·codec 은 그것의 보관소·창구·규칙이고, onChanged(줄들) 은 기기 안에 적힐 때마다 불린다.
+ *   afterPull 은 sync.js 의 syncOnce 에 그대로 넘긴다.
+ *   서버에 그 표가 아직 없으면(옛 SQL 만 실행한 상태) 그것만 건너뛴다. 항목은 평소대로 맞춰지고,
+ *   그것의 변경은 기기에 남아 있다가 표가 생기면 올라간다. 그동안 그것의 '올리지 못한 수'는 세지 않는다.
  *
  * request() 가 돌려주는 결과
  *   { outcome: 'done', stats }          맞췄다
@@ -72,8 +79,13 @@ export function createSyncController({
   lockName,
   win = globalThis,
   sessionWaitMs = SESSION_WAIT,
+  also = [],
 }) {
   const status = { phase: "idle", lastSyncAt: null, waiting: 0, failed: 0, message: "", code: "" };
+  // ready: 이 기기에서 그것을 서버와 맞춘 적이 있다 (보관소에 적어 두어 다음에 열 때도 안다).
+  // missing: 방금 맞추려 했더니 서버에 표가 없었다.
+  const extras = also.map((extra) => ({ ...extra, ready: false, missing: false }));
+  const snapshot = () => ({ ...status, missing: extras.filter((extra) => extra.missing).map((extra) => extra.name) });
   let running = null;
   let queued = null; // 맞추는 중에 들어온 다음 요청 { options, promise, resolve }
   let carried = {}; // 다른 창 때문에 미뤄 둔 특별 요청 (full, includeFailed)
@@ -89,10 +101,59 @@ export function createSyncController({
   function emit() {
     if (stopped) return;
     try {
-      onStatus({ ...status });
+      onStatus(snapshot());
     } catch (error) {
       console.error(error);
     }
+  }
+
+  function notifyExtra(extra, rows) {
+    if (stopped || !rows.length || !extra.onChanged) return;
+    try {
+      extra.onChanged(rows);
+    } catch (error) {
+      console.error(error);
+    }
+  }
+
+  async function loadReady() {
+    for (const extra of extras) {
+      try {
+        extra.ready = Boolean(await extra.store.getMeta("ready"));
+      } catch {
+        // 보관소가 닫힌 뒤일 수 있다
+      }
+    }
+  }
+
+  async function setReady(extra, ready) {
+    extra.missing = !ready;
+    if (extra.ready === ready) return;
+    extra.ready = ready;
+    try {
+      await extra.store.setMeta("ready", ready);
+    } catch {
+      // 보관소가 닫힌 뒤일 수 있다
+    }
+  }
+
+  /** 함께 맞출 것 하나를 맞춘다. 서버에 표가 없으면 건너뛴다 (그 밖의 문제는 그대로 넘긴다). */
+  async function syncExtra(extra, options) {
+    try {
+      await syncOnce({
+        store: extra.store,
+        remote: extra.remote,
+        codec: extra.codec,
+        ...options,
+        afterPull: extra.afterPull || null,
+        onChanged: (rows) => notifyExtra(extra, rows),
+      });
+    } catch (error) {
+      if (!(error instanceof RemoteError) || error.kind !== "setup") throw error;
+      await setReady(extra, false);
+      return;
+    }
+    await setReady(extra, true);
   }
 
   /**
@@ -110,9 +171,15 @@ export function createSyncController({
 
   async function refreshCounts() {
     try {
-      const counts = await store.countPending();
-      status.waiting = counts.waiting;
-      status.failed = counts.failed;
+      let { waiting, failed } = await store.countPending();
+      for (const extra of extras) {
+        if (!extra.ready) continue;
+        const counts = await extra.store.countPending();
+        waiting += counts.waiting;
+        failed += counts.failed;
+      }
+      status.waiting = waiting;
+      status.failed = failed;
     } catch {
       // 보관소가 닫힌 뒤일 수 있다
     }
@@ -162,6 +229,10 @@ export function createSyncController({
     let stats;
     try {
       stats = await syncOnce({ store, remote, ...options, onChanged: notifyChanged });
+      for (const extra of extras) {
+        if (stopped) return null;
+        await syncExtra(extra, options);
+      }
     } catch (error) {
       if (stopped) return null;
       if (!(error instanceof RemoteError)) {
@@ -233,6 +304,7 @@ export function createSyncController({
         if (merged.full) carried.full = true;
         if (merged.includeFailed) carried.includeFailed = true;
         await loadLastSync();
+        await loadReady();
         scheduleRetry(BUSY_RETRY);
       } else {
         carried = {};
@@ -296,7 +368,7 @@ export function createSyncController({
 
   return {
     get status() {
-      return { ...status };
+      return snapshot();
     },
 
     start() {
@@ -307,7 +379,7 @@ export function createSyncController({
       periodicTimer = setInterval(() => {
         if (win.document.visibilityState === "visible" && !running) request();
       }, PERIODIC);
-      Promise.all([refreshCounts(), loadLastSync()]).then(emit);
+      Promise.all([loadReady().then(refreshCounts), loadLastSync()]).then(emit);
       return request();
     },
 
@@ -322,7 +394,7 @@ export function createSyncController({
     /** 같은 기기의 다른 창이 무언가 바꿨을 때: 숫자만 다시 센다. */
     recount() {
       if (stopped) return;
-      Promise.all([refreshCounts(), loadLastSync()]).then(emit);
+      Promise.all([loadReady().then(refreshCounts), loadLastSync()]).then(emit);
     },
 
     request,

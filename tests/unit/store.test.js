@@ -284,3 +284,49 @@ test("사용자마다 보관소가 따로 있고, 지우면 비워진다", async
   assert.equal((await again.all()).length, 0);
   await assert.rejects(openStore("user-1", { idb: null }), /IndexedDB/);
 });
+
+test("옛 판(0.1)이 만든 보관소를 열면 내용이 그대로 남고, 폴더 목록을 바로 쓸 수 있다", async () => {
+  const idb = new IDBFactory();
+  // 0.1 판이 만들던 모양: 항목 저장소(올릴 것 찾아보기 포함)와 기록 저장소뿐이고, 폴더 저장소는 없다
+  const old = await new Promise((resolve, reject) => {
+    const open = idb.open(dbNameFor("user-1"), 1);
+    open.onupgradeneeded = () => {
+      open.result.createObjectStore("items", { keyPath: "id" }).createIndex("dirty", "dirty");
+      open.result.createObjectStore("meta");
+    };
+    open.onsuccess = () => resolve(open.result);
+    open.onerror = () => reject(open.error);
+  });
+  const waiting = createItem({ url: "https://example.com/a", title: "아직 올리지 못한 글", folder: "개발/웹" }, T0).item;
+  const synced = { ...createItem({ url: "https://example.com/b", title: "이미 올린 글", folder: "자연" }, T0).item, dirty: 0, rev: 7, updatedAt: iso(T0) };
+  await new Promise((resolve, reject) => {
+    const tx = old.transaction(["items", "meta"], "readwrite");
+    tx.objectStore("items").put(waiting);
+    tx.objectStore("items").put(synced);
+    tx.objectStore("meta").put(7, "cursor");
+    tx.objectStore("meta").put(iso(T0), "lastSyncAt");
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  old.close();
+
+  const store = await openStore("user-1", { idb });
+  const byTitle = (a, b) => (a.title < b.title ? -1 : 1);
+  assert.deepEqual((await store.all()).sort(byTitle), [waiting, synced].sort(byTitle), "항목이 하나도 빠지거나 바뀌지 않는다");
+  assert.deepEqual((await store.getDirty()).map((item) => item.id), [waiting.id], "아직 올리지 못한 변경이 남아 있다");
+  assert.equal(await store.getMeta("cursor"), 7, "어디까지 받았는지도 남아 있다");
+  assert.equal(await store.getMeta("lastSyncAt"), iso(T0));
+
+  assert.deepEqual(await store.folders.all(), []);
+  assert.equal(await store.folders.getMeta("cursor"), undefined, "폴더 목록은 처음부터 받는다");
+  const written = await store.applyPlan({ folders: [{ op: "ensure", path: "여행" }] }, T0 + 1000);
+  assert.deepEqual(written.folders.map((row) => row.path), ["여행"]);
+  assert.deepEqual((await store.folders.getDirty()).map((row) => row.path), ["여행"]);
+  store.close();
+
+  // 다시 열어도 그대로다
+  const again = await openStore("user-1", { idb });
+  assert.equal((await again.all()).length, 2);
+  assert.deepEqual((await again.folders.all()).map((row) => row.path), ["여행"]);
+  again.close();
+});

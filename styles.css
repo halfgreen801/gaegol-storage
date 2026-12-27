@@ -312,12 +312,19 @@ a {
   gap: 14px;
   min-height: 100vh;
   min-height: 100dvh;
+  padding: 24px;
   color: var(--muted);
   font-size: 15px;
+  text-align: center;
 }
 
 .boot img {
   border-radius: 14px;
+}
+
+.boot p {
+  max-width: 340px;
+  margin: 0;
 }
 
 .login {
@@ -371,7 +378,8 @@ a {
   gap: 6px;
 }
 
-.field > span:first-child {
+.field > span:first-child,
+.field > label:first-child {
   color: var(--muted);
   font-size: 13px;
   font-weight: 600;
@@ -379,6 +387,7 @@ a {
 
 .field input,
 .field textarea,
+.field select,
 .select select {
   width: 100%;
   min-height: 44px;
@@ -397,10 +406,21 @@ a {
 
 .field input:focus,
 .field textarea:focus,
+.field select:focus,
 .select select:focus {
   border-color: var(--accent);
   outline: 3px solid var(--accent-ring);
   outline-offset: 0;
+}
+
+.field select {
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+
+.field select:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .field-row {
@@ -409,7 +429,8 @@ a {
   gap: 4px;
 }
 
-.field-row input {
+.field-row input,
+.field-row select {
   flex: 1;
   min-width: 0;
 }
@@ -426,6 +447,16 @@ a {
   background: var(--accent-soft);
   color: var(--ink);
   font-size: 14px;
+  /* 띄어쓰기 없는 긴 이름이 들어가도 줄을 바꾼다 */
+  overflow-wrap: anywhere;
+}
+
+.notice.warn {
+  background: var(--warning-soft);
+}
+
+.notice.problem {
+  background: var(--danger-soft);
 }
 
 .switch-row {
@@ -616,6 +647,8 @@ a {
 
 .nav-group {
   display: grid;
+  /* 긴 폴더 이름이 메뉴를 옆으로 밀지 않게 한다 (이름은 말줄임으로 자른다). */
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
 }
 
@@ -630,6 +663,36 @@ a {
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.02em;
+}
+
+/* 제목 옆에 작은 단추가 붙는 줄 (폴더 · 관리) */
+.nav-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 2px;
+}
+
+.nav-head h2 {
+  padding-bottom: 0;
+}
+
+.nav-action {
+  min-height: 32px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 980px;
+  background: transparent;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+@media (hover: hover) {
+  .nav-action:hover {
+    background: var(--accent-soft);
+  }
 }
 
 .nav-empty {
@@ -1236,6 +1299,8 @@ a {
 
 .dialog-body {
   display: grid;
+  /* 안의 내용(긴 폴더 이름, 고르는 칸 등)이 창을 옆으로 밀지 않게 한다. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   min-height: 0;
   padding: 10px 20px 18px;
@@ -1260,10 +1325,206 @@ a {
   color: var(--muted);
   font-size: 15px;
   white-space: pre-line;
+  overflow-wrap: anywhere;
 }
 
 .ask-message:empty {
   display: none;
+}
+
+/* ---------- 폴더 관리 창 ---------- */
+
+.fm-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* 넓은 화면에서는 창 높이를 정해 둔다. 알림이 뜨거나 폴더가 늘어도 아래쪽 단추가 제자리에 있어,
+   '위로'를 같은 자리에서 여러 번 누를 수 있다. (좁은 화면에서는 창이 화면 아래에 붙어 있어 그대로 된다.) */
+@media (min-width: 900px) {
+  #foldersDialog {
+    height: min(640px, calc(100vh - 24px));
+    height: min(640px, calc(100dvh - 24px));
+  }
+}
+
+#foldersDialog .dialog-body {
+  flex: 1 1 auto;
+  align-content: start;
+}
+
+.fm-notice-slot {
+  flex: none;
+  padding: 0 20px;
+}
+
+.fm-notice-slot .notice {
+  margin: 2px 0 8px;
+}
+
+.fm-tree {
+  display: grid;
+  /* 긴 이름이 목록을 옆으로 밀지 않게 한다 (이름은 말줄임으로 자른다). */
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+}
+
+.fm-item {
+  border-radius: var(--radius-sm);
+}
+
+.fm-item.selected {
+  background: var(--accent-soft);
+}
+
+.fm-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px 0 calc(10px + var(--depth, 0) * 18px);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  font-size: 15px;
+  text-align: left;
+}
+
+@media (hover: hover) {
+  .fm-row:hover {
+    background: var(--fill);
+  }
+}
+
+.fm-item.selected > .fm-row {
+  font-weight: 600;
+}
+
+.fm-row .icon {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  color: var(--muted);
+}
+
+.fm-item.selected > .fm-row .icon {
+  color: var(--accent);
+}
+
+.fm-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fm-count {
+  flex: none;
+  color: var(--faint);
+  font-size: 13px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 고른 폴더로 할 일: 창 아래쪽에 붙어 있는 줄 */
+.fm-toolbar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  flex: none;
+  padding: 10px 16px calc(12px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.fm-toolbar[hidden] {
+  display: none;
+}
+
+.fm-picked {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.fm-actions .btn {
+  min-height: 40px;
+  padding: 0 13px;
+  font-size: 14px;
+}
+
+/* 꺼진 단추는 가리켜도 반응하지 않는다 (맨 위에 닿은 뒤 '위로'를 더 눌러도 아무 일도 없다). */
+.fm-actions .btn:disabled {
+  opacity: 0.4;
+  pointer-events: none;
+}
+
+.fm-problem {
+  padding: 0 12px 8px calc(36px + var(--depth, 0) * 18px);
+  color: var(--danger);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.fm-empty {
+  padding: 16px 0;
+  color: var(--muted);
+  font-size: 14px;
+  text-align: center;
+}
+
+/* 여럿 가운데 하나 고르기 (폴더를 지울 때 안의 항목을 어떻게 할지) */
+.choices {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.choices legend {
+  padding: 0 0 6px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.choice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  cursor: pointer;
+}
+
+.choice input {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.choice small {
+  display: block;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.choice-detail {
+  margin: 0 0 4px 30px;
 }
 
 .settings {

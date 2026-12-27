@@ -3,8 +3,11 @@
 import { RemoteError } from "./sync.js";
 
 export const TABLE = "storage_items";
-const COLUMNS =
+const ITEM_COLUMNS =
   "id,url,title,note,folder,tags,is_reading,reading_at,source,created_at,edited_at,deleted_at,updated_at,rev";
+/** 폴더 목록 표. 항목 표와 같은 방식으로 주고받는다. */
+export const FOLDER_TABLE = "storage_folders";
+export const FOLDER_COLUMNS = "id,path,sort_order,created_at,edited_at,deleted_at,updated_at,rev";
 const PUSH_RETURN = "id,rev,edited_at,updated_at";
 
 /** 요청 하나를 기다리는 가장 긴 시간. 답이 없는 요청이 맞추기 전체를 붙잡아 두지 않게 한다. */
@@ -40,8 +43,13 @@ export function toRemoteError(error, status = 0) {
  *   두 계정의 목록이 섞이는 일을 한 번 더 막는다: 다른 계정의 로그인 정보로는 읽으면 빈 답이,
  *   올리면 거절이 돌아온다.
  * timeoutMs: 요청 하나를 기다리는 가장 긴 시간
+ * table, columns: 주고받을 표와 그 칸들. 주지 않으면 항목 표.
+ * conflict: 올릴 때 "같은 줄"을 가리는 칸들 (그 표의 기본 키).
  */
-export function createRemote(client, { userId = null, timeoutMs = REQUEST_TIMEOUT } = {}) {
+export function createRemote(
+  client,
+  { userId = null, timeoutMs = REQUEST_TIMEOUT, table = TABLE, columns = ITEM_COLUMNS, conflict = "id" } = {},
+) {
   const wait = Number(timeoutMs) > 0 ? Number(timeoutMs) : REQUEST_TIMEOUT;
   const mine = (query) => (userId ? query.eq("user_id", userId) : query);
 
@@ -67,25 +75,33 @@ export function createRemote(client, { userId = null, timeoutMs = REQUEST_TIMEOU
   return {
     /** afterRev 보다 번호가 큰 줄을 번호 순서로 limit 개까지 */
     pull(afterRev, limit) {
-      return send(() => mine(client.from(TABLE).select(COLUMNS)).gt("rev", afterRev).order("rev", { ascending: true }).limit(limit));
+      return send(() => mine(client.from(table).select(columns)).gt("rev", afterRev).order("rev", { ascending: true }).limit(limit));
     },
 
     /** 줄들을 올린다. 서버가 받아들인 줄의 번호와 시각을 돌려준다. */
     push(rows) {
       const owned = userId ? rows.map((row) => ({ ...row, user_id: userId })) : rows;
-      return send(() => client.from(TABLE).upsert(owned, { onConflict: "id" }).select(PUSH_RETURN));
+      return send(() => client.from(table).upsert(owned, { onConflict: conflict }).select(PUSH_RETURN));
     },
 
     /** 식별자로 줄들을 받는다 (서버가 받지 않은 항목을 정리할 때) */
     fetch(ids) {
       if (!ids.length) return Promise.resolve([]);
-      return send(() => mine(client.from(TABLE).select(COLUMNS)).in("id", ids));
+      return send(() => mine(client.from(table).select(columns)).in("id", ids));
     },
 
     /** 표에 닿을 수 있는지만 본다 (연결 점검용) */
     async probe() {
-      await send(() => mine(client.from(TABLE).select("id")).limit(1));
+      await send(() => mine(client.from(table).select("id")).limit(1));
       return true;
     },
   };
+}
+
+/**
+ * 폴더 목록을 주고받는 창구.
+ * 폴더 줄의 식별자는 경로에서 계산한 값이라, 서버는 줄을 (사용자, 식별자)로 구분한다 (supabase/schema.sql).
+ */
+export function createFolderRemote(client, options = {}) {
+  return createRemote(client, { ...options, table: FOLDER_TABLE, columns: FOLDER_COLUMNS, conflict: "user_id,id" });
 }

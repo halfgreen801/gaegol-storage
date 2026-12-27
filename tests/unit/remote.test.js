@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createRemote, toRemoteError } from "../../js/core/remote-supabase.js";
+import { createFolderRemote, createRemote, toRemoteError } from "../../js/core/remote-supabase.js";
 import { RemoteError } from "../../js/core/sync.js";
 import { fakeFetch, jsonResponse, loadSupabase, neverAnswers } from "../support/load-supabase.js";
 
@@ -79,6 +79,41 @@ test("식별자로 받기와 연결 점검도 이 사람의 줄만 본다", asyn
   assert.equal(await remote.probe(), true);
   assert.equal(calls[1].params.get("user_id"), `eq.${ME}`);
   assert.equal(calls[1].params.get("limit"), "1");
+});
+
+test("폴더 목록: 폴더 표와 주고받고, 올릴 때는 (사용자, 식별자)로 같은 줄을 가린다", async () => {
+  const net = fakeFetch((call) => (call.method === "POST" ? jsonResponse(201, [{ id: ID_A, rev: 9, edited_at: "x", updated_at: "y" }]) : jsonResponse(200, [])));
+  const client = supabase.createClient("https://project.example.test", "ANON", {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    global: { fetch: net.fetch },
+  });
+  const remote = createFolderRemote(client, { userId: ME });
+  const sent = { id: ID_A, path: "개발/웹", sort_order: 2, created_at: "2026-12-27T00:00:00.000Z", edited_at: "2026-12-27T00:00:00.000Z", deleted_at: null };
+
+  assert.deepEqual(await remote.push([sent]), [{ id: ID_A, rev: 9, edited_at: "x", updated_at: "y" }]);
+  const push = net.calls[0];
+  assert.equal(push.method, "POST");
+  assert.equal(push.path, "/rest/v1/storage_folders");
+  // 폴더 줄의 식별자는 경로에서 계산한 값이라 계정끼리 겹칠 수 있다. 서버의 열쇠가 (user_id, id) 인 것과 맞아야 한다.
+  assert.equal(push.params.get("on_conflict"), "user_id,id");
+  assert.equal(push.params.get("select"), "id,rev,edited_at,updated_at");
+  assert.match(push.headers.prefer, /resolution=merge-duplicates/);
+  assert.deepEqual(push.body, [{ ...sent, user_id: ME }]);
+
+  await remote.pull(3, 500);
+  const pull = net.calls[1];
+  assert.equal(pull.path, "/rest/v1/storage_folders");
+  assert.equal(pull.params.get("select"), "id,path,sort_order,created_at,edited_at,deleted_at,updated_at,rev");
+  assert.equal(pull.params.get("user_id"), `eq.${ME}`);
+  assert.equal(pull.params.get("rev"), "gt.3");
+  assert.equal(pull.params.get("order"), "rev.asc");
+
+  await remote.fetch([ID_A]);
+  assert.equal(net.calls[2].path, "/rest/v1/storage_folders");
+  assert.equal(net.calls[2].params.get("id"), `in.(${ID_A})`);
+  assert.equal(net.calls[2].params.get("user_id"), `eq.${ME}`);
+  assert.equal(await remote.probe(), true);
+  assert.equal(net.calls[3].path, "/rest/v1/storage_folders");
 });
 
 test("서버가 답하지 않으면 정해진 시간 뒤에 끊고 '연결 문제'로 알린다", async () => {

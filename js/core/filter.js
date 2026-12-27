@@ -87,50 +87,7 @@ export function countViews(items, now = Date.now()) {
   return counts;
 }
 
-/**
- * 폴더 나무. 각 마디: { name, path, count(바로 안), total(아래 포함), children }
- */
-export function buildFolderTree(items) {
-  const root = { name: "", path: "", count: 0, total: 0, children: [], index: new Map() };
-  for (const item of items) {
-    if (item.deletedAt || !item.folder) continue;
-    let node = root;
-    let path = "";
-    for (const name of item.folder.split("/")) {
-      path = path ? path + "/" + name : name;
-      let child = node.index.get(name);
-      if (!child) {
-        child = { name, path, count: 0, total: 0, children: [], index: new Map() };
-        node.index.set(name, child);
-        node.children.push(child);
-      }
-      child.total += 1;
-      node = child;
-    }
-    node.count += 1;
-  }
-  const finish = (node) => {
-    delete node.index;
-    node.children.sort((a, b) => a.name.localeCompare(b.name, "ko"));
-    node.children.forEach(finish);
-  };
-  finish(root);
-  return root.children;
-}
-
-/** 폴더 경로 전체 목록 (입력 도우미용), 가나다순 */
-export function listFolders(items) {
-  const set = new Set();
-  for (const item of items) {
-    if (item.deletedAt || !item.folder) continue;
-    let path = "";
-    for (const name of item.folder.split("/")) {
-      path = path ? path + "/" + name : name;
-      set.add(path);
-    }
-  }
-  return [...set].sort((a, b) => a.localeCompare(b, "ko"));
-}
+// 폴더 나무는 js/core/folders.js 의 buildFolderTree 가 만든다 (직접 만든 빈 폴더와 순서를 함께 다룬다).
 
 /** 태그와 쓰인 횟수. 많이 쓴 순서, 같으면 가나다순 */
 export function countTags(items) {

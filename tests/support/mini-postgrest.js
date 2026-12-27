@@ -8,37 +8,50 @@
 import { asRole } from "./db.js";
 
 export const TABLE = "storage_items";
-const COLUMNS = new Set([
-  "id", "user_id", "url", "title", "note", "folder", "tags", "is_reading", "reading_at",
-  "source", "created_at", "edited_at", "deleted_at", "updated_at", "rev",
-]);
+export const FOLDER_TABLE = "storage_folders";
+
+/** 앱이 쓰는 표들: 칸 이름과, 올릴 때 "같은 줄"을 가리는 칸들 (그 표의 기본 키와 같아야 한다) */
+const TABLES = {
+  [TABLE]: {
+    columns: new Set([
+      "id", "user_id", "url", "title", "note", "folder", "tags", "is_reading", "reading_at",
+      "source", "created_at", "edited_at", "deleted_at", "updated_at", "rev",
+    ]),
+    conflict: ["id"],
+  },
+  [FOLDER_TABLE]: {
+    columns: new Set(["id", "user_id", "path", "sort_order", "created_at", "edited_at", "deleted_at", "updated_at", "rev"]),
+    conflict: ["user_id", "id"],
+  },
+};
 
 function fail(status, code, message, extra = {}) {
   return { status, body: { code, message, details: null, hint: null, ...extra } };
 }
 
-function parseColumns(value, what) {
+const missingTable = (name) => fail(404, "PGRST205", `Could not find the table 'public.${name}' in the schema cache`);
+
+function parseColumns(table, value, what) {
   const names = String(value)
     .split(",")
     .map((name) => name.trim().replace(/^"(.*)"$/, "$1"));
   for (const name of names) {
-    if (!COLUMNS.has(name)) throw fail(400, "PGRST204", `Could not find the '${name}' column of '${TABLE}' in the schema cache (${what})`);
+    if (!TABLES[table].columns.has(name)) throw fail(400, "PGRST204", `Could not find the '${name}' column of '${table}' in the schema cache (${what})`);
   }
   return names;
 }
 
-function selectList(params) {
+function selectList(table, params) {
   const select = params.get("select");
   if (!select || select === "*") return "*";
-  return parseColumns(select, "select").map((c) => `"${c}"`).join(", ");
+  return parseColumns(table, select, "select").map((c) => `"${c}"`).join(", ");
 }
 
-function pgError(error, role) {
+function pgError(error, role, table) {
   const code = String(error.code || "");
   const body = { code, message: error.message, details: error.detail || null, hint: error.hint || null };
-  if (code === "42P01") {
-    return { status: 404, body: { ...body, code: "PGRST205", message: `Could not find the table 'public.${TABLE}' in the schema cache` } };
-  }
+  // 표가 없는 데이터베이스 (SQL 을 아직 실행하지 않았거나, 옛 SQL 만 실행한 상태)
+  if (code === "42P01") return missingTable(table);
   if (code === "42501") return { status: role === "authenticated" ? 403 : 401, body };
   if (code === "23505" || code === "23503") return { status: 409, body };
   if (code.startsWith("22") || code.startsWith("23")) return { status: 400, body };
@@ -55,10 +68,9 @@ export async function handleRest(pool, request) {
   const { method, path, params, claims } = request;
   const prefer = String(request.prefer || "");
   const role = claims?.role === "authenticated" ? "authenticated" : "anon";
+  const table = path.slice(1);
   try {
-    if (path !== "/" + TABLE) {
-      throw fail(404, "PGRST205", `Could not find the table 'public.${path.slice(1)}' in the schema cache`);
-    }
+    if (!Object.hasOwn(TABLES, table)) throw missingTable(table);
 
     if (method === "GET") {
       const where = [];
@@ -97,7 +109,7 @@ export async function handleRest(pool, request) {
       }
       const sql =
         `select coalesce(json_agg(t), '[]'::json)::text as body from (` +
-        `select ${selectList(params)} from public.${TABLE}` +
+        `select ${selectList(table, params)} from public.${table}` +
         (where.length ? " where " + where.join(" and ") : "") + order + limit + `) t`;
       const result = await asRole(pool, claims, (client) => client.query(sql, values));
       return { status: 200, text: result.rows[0].body };
@@ -107,14 +119,18 @@ export async function handleRest(pool, request) {
       for (const key of params.keys()) {
         if (!["select", "on_conflict", "columns"].includes(key)) throw fail(400, "PGRST100", `unsupported query parameter: ${key}`);
       }
-      if (params.get("on_conflict") !== "id") throw fail(400, "PGRST100", "on_conflict=id is required");
+      const conflict = TABLES[table].conflict;
+      // 진짜 통로는 on_conflict 의 칸들과 꼭 맞는 고유 규칙(기본 키)이 없으면 PostgreSQL 오류(42P10)로 거절한다.
+      if (params.get("on_conflict") !== conflict.join(",")) {
+        throw fail(400, "42P10", "there is no unique or exclusion constraint matching the ON CONFLICT specification");
+      }
       if (!/resolution=merge-duplicates/.test(prefer)) throw fail(400, "PGRST100", "Prefer: resolution=merge-duplicates is required");
       const rows = Array.isArray(request.body) ? request.body : [request.body];
       if (!rows.length || rows.some((row) => !row || typeof row !== "object" || Array.isArray(row))) {
         throw fail(400, "PGRST102", "Empty or invalid json");
       }
       const keys = Object.keys(rows[0]);
-      const columns = params.has("columns") ? parseColumns(params.get("columns"), "columns") : parseColumns(keys.join(","), "body");
+      const columns = params.has("columns") ? parseColumns(table, params.get("columns"), "columns") : parseColumns(table, keys.join(","), "body");
       // PostgREST 는 줄마다 칸이 다르면 묶음을 거절한다 (columns 를 주지 않았을 때).
       if (!params.has("columns")) {
         for (const row of rows) {
@@ -124,7 +140,7 @@ export async function handleRest(pool, request) {
           }
         }
       }
-      for (const row of rows) for (const key of Object.keys(row)) parseColumns(key, "body");
+      for (const row of rows) for (const key of Object.keys(row)) parseColumns(table, key, "body");
       if (!columns.includes("id")) throw fail(400, "23502", 'null value in column "id" violates not-null constraint');
 
       const list = columns.map((c) => `"${c}"`).join(", ");
@@ -132,9 +148,9 @@ export async function handleRest(pool, request) {
       const returning = /return=representation/.test(prefer);
       const sql =
         `with pgrst_source as (` +
-        `insert into public.${TABLE} (${list}) ` +
-        `select ${list} from json_populate_recordset(null::public.${TABLE}, $1::json) ` +
-        `on conflict (id) do update set ${updates} returning ${returning ? selectList(params) : "1"}` +
+        `insert into public.${table} (${list}) ` +
+        `select ${list} from json_populate_recordset(null::public.${table}, $1::json) ` +
+        `on conflict (${conflict.map((c) => `"${c}"`).join(", ")}) do update set ${updates} returning ${returning ? selectList(table, params) : "1"}` +
         `) select coalesce(json_agg(t), '[]'::json)::text as body from pgrst_source t`;
       const result = await asRole(pool, claims, (client) => client.query(sql, [JSON.stringify(rows)]));
       return returning ? { status: 201, text: result.rows[0].body } : { status: 201, text: "" };
@@ -143,6 +159,6 @@ export async function handleRest(pool, request) {
     throw fail(405, "PGRST117", `Unsupported HTTP method: ${method}`);
   } catch (error) {
     if (error && error.status && error.body) return error;
-    return pgError(error, role);
+    return pgError(error, role, table);
   }
 }

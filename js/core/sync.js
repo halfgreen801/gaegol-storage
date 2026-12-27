@@ -10,6 +10,9 @@
 
 import { findProblem, toRow } from "./model.js";
 
+/** 항목을 서버에 올릴 때 쓰는 규칙. 폴더 줄처럼 다른 것을 맞출 때는 그것의 규칙을 넘긴다. */
+const ITEM_CODEC = Object.freeze({ toRow, findProblem });
+
 export const PULL_PAGE = 500;
 export const PUSH_BATCH = 100;
 export const FETCH_BATCH = 50;
@@ -50,10 +53,10 @@ async function pullAll(ctx, from) {
 }
 
 async function pushRows(ctx, batch) {
-  const { store, remote, stats } = ctx;
+  const { store, remote, stats, codec } = ctx;
   const sendable = [];
   for (const item of batch) {
-    const problem = findProblem(item);
+    const problem = codec.findProblem(item);
     if (problem) {
       ctx.note(await store.markFailed(item, problem));
       stats.failed += 1;
@@ -65,7 +68,7 @@ async function pushRows(ctx, batch) {
 
   let accepted;
   try {
-    accepted = await remote.push(sendable.map(toRow));
+    accepted = await remote.push(sendable.map(codec.toRow));
   } catch (error) {
     if (!(error instanceof RemoteError) || error.kind !== "data") throw error;
     // 묶음 가운데 한 줄만 문제여도 묶음 전체가 거절된다. 하나씩 다시 보내 문제의 줄을 가려낸다.
@@ -108,13 +111,27 @@ async function settleRejected(ctx) {
  * includeFailed: 전에 거절당한 항목도 다시 올려 본다.
  * onChanged(항목들): 기기 안 보관소에 무언가 적을 때마다 바로 부른다. 맞추기가 중간에
  *   실패해도 그때까지 적힌 것은 화면에 나타나야 하기 때문이다.
+ * codec: 올릴 때 쓰는 규칙 { toRow, findProblem }. 주지 않으면 항목의 규칙.
+ *   (항목이 아닌 것을 맞출 때는 store 와 remote 도 그것의 것을 넘긴다.)
+ * afterPull(): 서버의 지금 내용을 다 받은 뒤, 올리기 전에 한 번 부른다. 서버의 내용을 알아야만
+ *   할 수 있는 기기 쪽 정리를 여기서 하고, 그때 바뀐 것들을 돌려준다. 방금 적은 것은 이어서 올라간다.
  * 결과: { pulled, pushed, superseded, failed, trashed, changed: 바뀐 항목들 }
  */
-export async function syncOnce({ store, remote, full = false, includeFailed = false, nowMs = Date.now(), onChanged = null }) {
+export async function syncOnce({
+  store,
+  remote,
+  codec = ITEM_CODEC,
+  full = false,
+  includeFailed = false,
+  nowMs = Date.now(),
+  onChanged = null,
+  afterPull = null,
+}) {
   const stats = { pulled: 0, pushed: 0, superseded: 0, failed: 0, trashed: 0, changed: [] };
   const ctx = {
     store,
     remote,
+    codec,
     stats,
     full,
     seen: full ? new Set() : null,
@@ -138,6 +155,7 @@ export async function syncOnce({ store, remote, full = false, includeFailed = fa
     ctx.full = false;
     ctx.seen = null;
   }
+  if (afterPull) ctx.note((await afterPull()) || []);
 
   const dirty = await store.getDirty({ includeFailed });
   for (let i = 0; i < dirty.length; i += PUSH_BATCH) {

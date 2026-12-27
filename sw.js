@@ -3,7 +3,7 @@
 // 그래서 새 판을 올린 뒤 따로 손대지 않아도 다음에 열 때 새 판이 적용된다.
 
 const CACHE_PREFIX = "gaegol-storage-shell-";
-const CACHE_NAME = CACHE_PREFIX + "v2";
+const CACHE_NAME = CACHE_PREFIX + "v3";
 const SHELL_FILES = [
   "./",
   "./index.html",
@@ -16,6 +16,7 @@ const SHELL_FILES = [
   "./apple-touch-icon.png",
   "./vendor/supabase-js.min.js",
   "./js/theme-init.js",
+  "./js/boot-guard.js",
   "./js/main.js",
   "./js/sync-controller.js",
   "./js/ui/dom.js",
@@ -23,6 +24,7 @@ const SHELL_FILES = [
   "./js/core/bookmarks-html.js",
   "./js/core/device-kv.js",
   "./js/core/filter.js",
+  "./js/core/folders.js",
   "./js/core/importer.js",
   "./js/core/model.js",
   "./js/core/remote-supabase.js",

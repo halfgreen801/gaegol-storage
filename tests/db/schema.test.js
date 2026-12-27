@@ -86,7 +86,7 @@ test("SQL 을 여러 번 실행해도 같은 결과가 나온다", async () => {
   assert.equal(rows.length, 1);
   assert.equal(rows[0].title, "다시 실행해도 남아 있어야 하는 글");
   const policies = await db.pool.query("select count(*)::int as n from pg_policies where tablename = 'storage_items'");
-  assert.equal(policies.rows[0].n, 4);
+  assert.equal(policies.rows[0].n, 3, "읽기, 넣기, 고치기");
 });
 
 test("로그인하지 않으면 읽지도 쓰지도 못한다", async () => {
@@ -105,7 +105,9 @@ test("Supabase 가 미리 주는 권한 중 앱에 필요한 것만 남긴다 (�
       where table_schema = 'public' and table_name = 'storage_items' and grantee in ('anon', 'authenticated', 'PUBLIC')
       group by grantee`,
   );
-  assert.deepEqual(granted.rows, [{ grantee: "authenticated", privileges: "DELETE,INSERT,SELECT,UPDATE" }]);
+  assert.deepEqual(granted.rows, [{ grantee: "authenticated", privileges: "INSERT,SELECT,UPDATE" }]);
+  // 본인 줄이라도 실제로 지우지는 못한다 ('지웠다'는 줄이 사라지면 다른 기기가 그 항목을 되살린다)
+  await assert.rejects(asUser(db.pool, ALICE, (c) => c.query("delete from public.storage_items where user_id = $1", [ALICE])), /permission denied/);
 
   const sequence = await db.pool.query(
     `select has_sequence_privilege('authenticated', 'public.storage_items_rev_seq', 'USAGE') as usage,
@@ -142,8 +144,8 @@ test("남의 줄은 보지도, 고치지도, 지우지도, 가로채지도 못�
 
   const updated = await asUser(db.pool, BOB, (c) => c.query("update public.storage_items set title = 'x' where id = $1", [mine.id]));
   assert.equal(updated.rowCount, 0);
-  const removed = await asUser(db.pool, BOB, (c) => c.query("delete from public.storage_items where id = $1", [mine.id]));
-  assert.equal(removed.rowCount, 0);
+  await assert.rejects(asUser(db.pool, BOB, (c) => c.query("delete from public.storage_items where id = $1", [mine.id])), /permission denied/);
+  assert.ok((await pull(ALICE)).rows.some((r) => r.id === mine.id));
 
   await assert.rejects(
     asUser(db.pool, BOB, (c) => c.query("insert into public.storage_items (id, user_id, url) values ($1, $2, 'https://x.example/')", [newId(), ALICE])),

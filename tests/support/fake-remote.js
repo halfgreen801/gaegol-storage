@@ -11,6 +11,8 @@ export class FakeServer {
     this.calls = { pull: 0, push: 0, fetch: 0 };
     this.failNext = [];
     this.rejectRow = null;
+    /** 값이 있는 동안 모든 요청이 이 오류로 실패한다 (예: 표가 아직 없는 서버) */
+    this.always = null;
   }
 
   /** 다음 요청 n번을 주어진 오류로 실패시킨다 */
@@ -21,6 +23,7 @@ export class FakeServer {
   remote() {
     const server = this;
     const guard = () => {
+      if (server.always) throw server.always;
       const error = server.failNext.shift();
       if (error) throw error;
     };

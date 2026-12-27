@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildFolderTree, countTags, countViews, filterItems, isInFolder, listFolders } from "../../js/core/filter.js";
+import { countTags, countViews, filterItems, isInFolder } from "../../js/core/filter.js";
 import { createItem, editItem, trashItem } from "../../js/core/model.js";
 
 const T0 = Date.UTC(2026, 11, 27, 9, 0, 0);
@@ -64,15 +64,6 @@ test("줄 세우기", () => {
 test("숫자 세기", () => {
   assert.deepEqual(countViews(items, now), { all: 4, reading: 1, unfiled: 1, trash: 1 });
   assert.deepEqual(countViews(items, now + 40 * 86400000), { all: 4, reading: 1, unfiled: 1, trash: 0 });
-});
-
-test("폴더 나무", () => {
-  const tree = buildFolderTree(items);
-  assert.deepEqual(tree.map((n) => [n.path, n.count, n.total]), [["개발", 0, 2], ["자연", 0, 1]]);
-  const web = tree[0].children[0];
-  assert.deepEqual([web.path, web.count, web.total], ["개발/웹", 1, 2]);
-  assert.deepEqual(web.children.map((n) => n.path), ["개발/웹/CSS"]);
-  assert.deepEqual(listFolders(items), ["개발", "개발/웹", "개발/웹/CSS", "자연", "자연/양서류"]);
 });
 
 test("태그 세기", () => {

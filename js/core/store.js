@@ -1,12 +1,21 @@
 // 기기 안 보관소 (IndexedDB).
-// 항목과 "서버에서 어디까지 받았는지"를 같은 보관소에 둔다. 브라우저가 보관소를
-// 통째로 비우더라도 둘이 함께 사라져서, 다음에 처음부터 다시 받게 된다.
+// 항목, 폴더 목록, 그리고 "서버에서 어디까지 받았는지"를 같은 보관소에 둔다. 브라우저가 보관소를
+// 통째로 비우더라도 모두 함께 사라져서, 다음에 처음부터 다시 받게 된다.
+//
+// 항목(items)과 폴더 줄(folders)은 서버와 맞추는 방식이 같아서 같은 코드를 쓴다 (makeCollection).
+// 이 기기에서 한 변경은 모두 applyPlan 한 곳을 지난다. 항목과 폴더 줄을 한 묶음으로 적으므로
+// 폴더 이름 바꾸기처럼 둘을 함께 고치는 일이 중간에 끊겨 반만 적히는 일이 없다.
 
-import { editItem, fromRow, nextEditedAt, toIso } from "./model.js";
+import { AUTO_EDITED_AT, chainOf, createFolder, editFolder, folderFromRow, folderId, isNewerFolder } from "./folders.js";
+import { cleanFolder, editItem, fromRow, nextEditedAt, toIso } from "./model.js";
 
 const ITEMS = "items";
+const FOLDERS = "folders";
 const META = "meta";
-const VERSION = 1;
+const VERSION = 2;
+
+const ITEM_KIND = { name: ITEMS, fromRow, metaPrefix: "", refused: "서버가 이 항목을 받지 않았습니다" };
+const FOLDER_KIND = { name: FOLDERS, fromRow: folderFromRow, metaPrefix: "folders:", refused: "서버가 이 폴더를 받지 않았습니다" };
 
 export function dbNameFor(userId) {
   return `gaegol-storage:${userId}`;
@@ -36,9 +45,10 @@ export function openStore(userId, { idb = globalThis.indexedDB } = {}) {
     const open = idb.open(dbNameFor(userId), VERSION);
     open.onupgradeneeded = () => {
       const db = open.result;
-      if (!db.objectStoreNames.contains(ITEMS)) {
-        const items = db.createObjectStore(ITEMS, { keyPath: "id" });
-        items.createIndex("dirty", "dirty");
+      for (const name of [ITEMS, FOLDERS]) {
+        if (db.objectStoreNames.contains(name)) continue;
+        const store = db.createObjectStore(name, { keyPath: "id" });
+        store.createIndex("dirty", "dirty");
       }
       if (!db.objectStoreNames.contains(META)) db.createObjectStore(META);
     };
@@ -76,6 +86,322 @@ function makeStore(db, idb, userId) {
     return result;
   }
 
+  /** 서버와 맞추는 한 종류(항목 또는 폴더 줄)의 읽기와, 맞추기 절차가 쓰는 쓰기 */
+  function makeCollection(kind) {
+    const NAME = kind.name;
+    const metaKey = (key) => kind.metaPrefix + key;
+    const dirtyRows = () => request(db.transaction(NAME).objectStore(NAME).index("dirty").getAll(IDBKeyRange.only(1)));
+
+    return {
+      /** 지운 것을 포함한 전체 */
+      all() {
+        return request(db.transaction(NAME).objectStore(NAME).getAll());
+      },
+
+      get(id) {
+        return request(db.transaction(NAME).objectStore(NAME).get(id));
+      },
+
+      /** 아직 서버에 올리지 못한 것 */
+      async getDirty({ includeFailed = false } = {}) {
+        const rows = await dirtyRows();
+        return includeFailed ? rows : rows.filter((item) => !item.syncError);
+      },
+
+      async countPending() {
+        const rows = await dirtyRows();
+        let failed = 0;
+        for (const item of rows) if (item.syncError) failed += 1;
+        return { waiting: rows.length - failed, failed };
+      },
+
+      /**
+       * 서버에서 받은 줄을 반영하고, 어디까지 받았는지(cursor)를 같은 묶음 안에서 올린다.
+       * 이 기기에서 더 나중에 고친 것은 덮어쓰지 않는다.
+       * full: '전체 다시 맞추기' 중이다. 서버의 줄을 번호와 상관없이 그대로 믿는다.
+       * 돌려주는 값: 실제로 바뀐 것들
+       */
+      applyRemote(rows, { full = false } = {}) {
+        return write([NAME, META], async (tx) => {
+          const store = tx.objectStore(NAME);
+          const meta = tx.objectStore(META);
+          const changed = [];
+          let maxRev = 0;
+          for (const row of rows) {
+            const remote = kind.fromRow(row);
+            if (remote.rev > maxRev) maxRev = remote.rev;
+            const local = await request(store.get(remote.id));
+            // 이미 더 새 번호의 줄을 알고 있다. 늦게 도착한 옛 답이므로 버린다.
+            if (local && !full && remote.rev < local.rev) continue;
+            if (local && !local.dirty && local.rev === remote.rev && local.updatedAt === remote.updatedAt) continue;
+            if (local && local.dirty && Date.parse(remote.editedAt) < Date.parse(local.editedAt)) {
+              if (local.rev !== remote.rev) {
+                const kept = { ...local, rev: remote.rev };
+                store.put(kept);
+                changed.push(kept);
+              }
+              continue;
+            }
+            store.put(remote);
+            changed.push(remote);
+          }
+          const cursor = Number(await request(meta.get(metaKey("cursor")))) || 0;
+          if (maxRev > cursor) meta.put(maxRev, metaKey("cursor"));
+          return changed;
+        });
+      },
+
+      /**
+       * 올리기가 끝난 뒤 정리한다. sent 는 올린 시점의 것, accepted 는 서버가 받아들인 줄.
+       * 올리는 사이에 또 고친 것은 '올릴 것' 표시를 그대로 둔다.
+       */
+      markPushed(sent, accepted) {
+        const byId = new Map(accepted.map((row) => [row.id, row]));
+        return write([NAME], async (tx) => {
+          const store = tx.objectStore(NAME);
+          const changed = [];
+          for (const before of sent) {
+            const row = byId.get(before.id);
+            if (!row) continue;
+            const local = await request(store.get(before.id));
+            if (!local) continue;
+            const rev = Number(row.rev) || local.rev;
+            const next =
+              local.editedAt === before.editedAt
+                ? {
+                    ...local,
+                    dirty: 0,
+                    syncError: null,
+                    rev,
+                    updatedAt: toIso(row.updated_at),
+                    editedAt: toIso(row.edited_at) || local.editedAt,
+                  }
+                : { ...local, rev };
+            store.put(next);
+            changed.push(next);
+          }
+          return changed;
+        });
+      },
+
+      /** 올렸던 것들 가운데, 그 뒤로 바뀌지 않은 채 아직 '올릴 것'으로 남아 있는 것 */
+      async stillWaiting(sent) {
+        const tx = db.transaction(NAME);
+        const store = tx.objectStore(NAME);
+        const waiting = [];
+        for (const before of sent) {
+          const local = await request(store.get(before.id));
+          if (local && local.dirty && local.editedAt === before.editedAt) waiting.push(before);
+        }
+        return waiting;
+      },
+
+      /**
+       * 서버가 "더 나중 수정이 이미 있다"며 받지 않았는데, 받기로도 정리되지 않은 것을 정리한다.
+       * sent: 올렸던 시점의 것들, rows: 그것들에 대해 서버가 지금 갖고 있는 줄들.
+       * - 서버의 줄이 더 나중 수정이면 서버의 줄로 바꾼다 (나중에 고친 쪽 우선).
+       * - 서버의 줄이 더 오래됐는데도 거절됐다면 이 기기의 시계가 많이 앞서 있는 것이다.
+       *   서버가 시각을 바로잡아 받아 줄 때까지 '올릴 것'으로 남긴다.
+       * - 서버에 그 줄이 없으면 올리지 못한 것으로 표시한다.
+       * 올린 뒤 이 기기에서 또 고친 것은 건드리지 않는다.
+       * 돌려주는 값: 실제로 바뀐 것들
+       */
+      resolveRejected(sent, rows) {
+        const byId = new Map(rows.map((row) => [row.id, row]));
+        return write([NAME], async (tx) => {
+          const store = tx.objectStore(NAME);
+          const changed = [];
+          for (const before of sent) {
+            const local = await request(store.get(before.id));
+            if (!local || !local.dirty || local.editedAt !== before.editedAt) continue;
+            const row = byId.get(before.id);
+            let next;
+            if (!row) {
+              next = { ...local, syncError: kind.refused };
+            } else {
+              const remote = kind.fromRow(row);
+              if (Date.parse(remote.editedAt) >= Date.parse(local.editedAt)) next = remote;
+              else if (local.rev !== remote.rev) next = { ...local, rev: remote.rev };
+              else continue;
+            }
+            store.put(next);
+            changed.push(next);
+          }
+          return changed;
+        });
+      },
+
+      /** 서버가 받아 주지 않는 것에 이유를 적어 둔다. 다시 고치면 지워진다. */
+      markFailed(before, message) {
+        return write([NAME], async (tx) => {
+          const store = tx.objectStore(NAME);
+          const local = await request(store.get(before.id));
+          if (!local || local.editedAt !== before.editedAt) return [];
+          const next = { ...local, syncError: String(message || "올리지 못했습니다") };
+          store.put(next);
+          return [next];
+        });
+      },
+
+      /**
+       * '전체 다시 맞추기'용. 서버에 없는 것을 이 기기에서 지운 것으로 표시한다.
+       * 항목은 바로 없애지 않고 휴지통으로 가므로, 잘못 옮겨졌다면 되살릴 수 있다.
+       */
+      trashMissing(serverIds, nowIso) {
+        return write([NAME], async (tx) => {
+          const store = tx.objectStore(NAME);
+          const all = await request(store.getAll());
+          const changed = [];
+          for (const item of all) {
+            if (item.dirty || item.deletedAt || serverIds.has(item.id)) continue;
+            const next = { ...item, deletedAt: nowIso };
+            store.put(next);
+            changed.push(next);
+          }
+          return changed;
+        });
+      },
+
+      getMeta(key) {
+        return request(db.transaction(META).objectStore(META).get(metaKey(key)));
+      },
+
+      setMeta(key, value) {
+        return write([META], async (tx) => {
+          tx.objectStore(META).put(value, metaKey(key));
+        });
+      },
+    };
+  }
+
+  /**
+   * 폴더 줄에 대한 지시들을 적는다. 같은 경로의 줄이 여럿이어도(다른 방법으로 들어온 줄)
+   * 가장 나중에 고친 줄이 그 경로를 대표한다고 보고, 이 앱의 줄(경로로 계산한 식별자)을
+   * 그보다 나중 시각으로 적어 대표로 만든다.
+   */
+  async function applyFolderOps(store, ops, nowMs) {
+    const rows = await request(store.getAll());
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    const latest = new Map();
+    for (const row of rows) {
+      const seen = latest.get(row.path);
+      if (!seen || isNewerFolder(row, seen)) latest.set(row.path, row);
+    }
+    const nowIso = new Date(nowMs).toISOString();
+    const changed = new Map();
+    for (const op of ops) {
+      const path = op.path;
+      // 앱이 쓰는 모양이 아닌 경로(다른 방법으로 들어온 항목의 폴더 글자: 빈 단계, 앞뒤 빈칸)에는 줄을 만들지 않는다.
+      // 서버가 받지 않는 줄이라, 만들면 '올리지 못한 것'으로 영영 남는다.
+      if (!path || path !== cleanFolder(path)) continue;
+      const current = latest.get(path) || null;
+      const live = Boolean(current && !current.deletedAt);
+      let patch;
+      // 앱이 저절로 만드는 줄인가 (사람이 정한 것이 아닌가). 줄이 한 번도 없던 경로일 때만 그렇다.
+      let auto = false;
+      if (op.op === "remove") {
+        // 이미 지워졌거나, 줄이 없는데 '지웠다'는 표시까지 남길 필요는 없는 경우
+        if (current ? !live : !op.mark) continue;
+        patch = { deletedAt: nowIso, sortOrder: null };
+      } else if (op.op === "order") {
+        patch = { deletedAt: null, sortOrder: op.sortOrder ?? null };
+      } else if (op.op === "adopt") {
+        // 지운 줄이라도 있으면 그대로 둔다 (지운 결정을 되돌리지 않는다).
+        if (current) continue;
+        auto = true;
+        patch = { deletedAt: null, sortOrder: null };
+      } else if (op.op === "ensure") {
+        if (live) continue;
+        // 지웠던 폴더를 되살리는 것은 사람이 지금 한 일이다 (지운 줄보다 나중이어야 한다).
+        auto = Boolean(op.auto) && !current;
+        patch = { deletedAt: null, sortOrder: null };
+      } else {
+        continue;
+      }
+      const id = folderId(userId, path);
+      const own = byId.get(id) || null;
+      let next;
+      if (auto && !own) {
+        // 가장 오래된 수정 시각으로 적는다. 까닭은 js/core/folders.js 의 AUTO_EDITED_AT 에 있다.
+        next = { ...createFolder({ id, path }, nowMs), editedAt: AUTO_EDITED_AT };
+      } else {
+        // 대표 줄보다 반드시 나중이 되도록, 대표 줄의 시각을 바탕으로 고친다.
+        const base = { ...(own || createFolder({ id, path }, nowMs)), path };
+        if (current && current.editedAt > base.editedAt) base.editedAt = current.editedAt;
+        next = editFolder(base, patch, nowMs).item;
+      }
+      if (op.op === "order" && live && current.sortOrder === next.sortOrder) continue;
+      store.put(next);
+      byId.set(id, next);
+      latest.set(path, next);
+      changed.set(id, next);
+    }
+    return [...changed.values()];
+  }
+
+  /**
+   * 이 기기에서 한 변경 한 묶음을 적는다 (전부 되거나 전부 안 되거나).
+   *
+   * plan.newItems: 새로 만든 항목들. 이미 '올릴 것' 표시가 된 상태로 받는다.
+   * plan.items: [{ id, patch, evenDeleted }] 있던 항목 고치기.
+   *   화면이 들고 있던 사본이 아니라, 보관소에 지금 들어 있는 항목에 '고칠 칸'만 덧입힌다.
+   *   화면을 보는 사이 다른 기기의 변경이 들어와 있어도 그 변경을 옛 내용으로 덮어쓰지 않고,
+   *   수정 시각도 항상 지금 들어 있는 것보다 뒤가 된다.
+   *   patch 는 고칠 칸들, 또는 (지금 들어 있는 항목) => 고칠 칸들 | null 인 함수. null 이면 건드리지 않는다.
+   *   지운 항목은 건드리지 않는다. 되살리거나 지우려면 patch 에 deletedAt 을 넣는다.
+   *   (evenDeleted 가 참이면 지운 항목의 다른 칸도 고친다. 폴더 이름을 바꿀 때 쓴다.)
+   * plan.folders: [{ op, path, sortOrder, mark, auto }] 폴더 줄에 대한 지시.
+   *   'ensure' 그 경로의 폴더가 있게 한다 (지웠던 폴더면 되살린다)
+   *     auto: 사람이 새로 정한 것이 아니라 딸려서 생기는 줄이다 (항목을 넣은 폴더, 옮겨 받는 폴더)
+   *   'adopt' 그 경로의 줄이 한 번도 없었을 때만 만든다 (줄이 없던 예전 폴더를 목록에 올릴 때)
+   *   'remove' 지운다 (mark: 줄이 없어도 '지웠다'는 줄을 남긴다)
+   *   'order' 있게 하고 순서를 정한다 (sortOrder 가 null 이면 가나다순)
+   *   adopt 와 auto 로 '줄이 한 번도 없던 경로'에 만드는 줄은 가장 오래된 수정 시각으로 적는다.
+   *   다른 기기에서 사람이 한 결정이 언제 도착하든 그쪽이 남게 하기 위해서다 (folders.js 의 AUTO_EDITED_AT).
+   *
+   * 항목을 어떤 폴더에 새로 넣으면(새 항목, 폴더를 바꾼 항목, 되살린 항목) 그 폴더와 윗단계
+   * 폴더들이 폴더 목록에 있게 한다. 폴더는 직접 지우기 전까지 남는다는 규칙을 한 곳에서 지킨다.
+   *
+   * 돌려주는 값: { items: 실제로 바뀐 항목들, folders: 실제로 바뀐 폴더 줄들 }
+   */
+  function applyPlan(plan, nowMs = Date.now()) {
+    return write([ITEMS, FOLDERS], async (tx) => {
+      const items = tx.objectStore(ITEMS);
+      const changed = [];
+      const placed = new Set();
+
+      for (const item of plan.newItems || []) {
+        const stored = await request(items.get(item.id));
+        // 같은 식별자의 항목이 이미 있으면 그것을 고친 것으로 다뤄, 수정 시각이 뒤로 가지 않게 한다.
+        const next = stored
+          ? { ...item, rev: stored.rev, updatedAt: stored.updatedAt, editedAt: nextEditedAt(stored.editedAt, Date.parse(item.editedAt) || 0) }
+          : item;
+        items.put(next);
+        changed.push(next);
+        if (next.folder && !next.deletedAt) placed.add(next.folder);
+      }
+
+      for (const change of plan.items || []) {
+        const stored = await request(items.get(change.id));
+        if (!stored) continue;
+        const patch = typeof change.patch === "function" ? change.patch(stored) : change.patch;
+        if (!patch) continue;
+        if (stored.deletedAt && !("deletedAt" in patch) && !change.evenDeleted) continue;
+        const result = editItem(stored, patch, nowMs);
+        if (!result.ok) continue;
+        const next = result.item;
+        items.put(next);
+        changed.push(next);
+        if (next.folder && !next.deletedAt && (next.folder !== stored.folder || stored.deletedAt)) placed.add(next.folder);
+      }
+
+      const ops = [...(plan.folders || [])];
+      for (const folder of placed) for (const path of chainOf(folder)) ops.push({ op: "ensure", path, auto: true });
+      const folders = ops.length ? await applyFolderOps(tx.objectStore(FOLDERS), ops, nowMs) : [];
+      return { items: changed, folders };
+    });
+  }
+
   return {
     userId,
 
@@ -83,235 +409,28 @@ function makeStore(db, idb, userId) {
       return closed;
     },
 
-    /** 지운 항목을 포함한 전체 */
-    all() {
-      return request(db.transaction(ITEMS).objectStore(ITEMS).getAll());
-    },
+    ...makeCollection(ITEM_KIND),
 
-    get(id) {
-      return request(db.transaction(ITEMS).objectStore(ITEMS).get(id));
-    },
+    /** 폴더 줄 (서버와 맞추는 두 번째 종류). 항목과 같은 읽기·맞추기 기능을 갖는다. */
+    folders: makeCollection(FOLDER_KIND),
+
+    applyPlan,
 
     /**
      * 이 기기에서 새로 만든 항목을 적는다. 항목은 이미 dirty 표시가 된 상태로 받는다.
      * (있던 항목을 고칠 때는 patchLocal 을 쓴다.)
      * 돌려주는 값: 실제로 적은 항목들
      */
-    putLocal(items) {
-      return write([ITEMS], async (tx) => {
-        const store = tx.objectStore(ITEMS);
-        const written = [];
-        for (const item of items) {
-          const stored = await request(store.get(item.id));
-          // 같은 식별자의 항목이 이미 있으면 그것을 고친 것으로 다뤄, 수정 시각이 뒤로 가지 않게 한다.
-          const next = stored
-            ? { ...item, rev: stored.rev, updatedAt: stored.updatedAt, editedAt: nextEditedAt(stored.editedAt, Date.parse(item.editedAt) || 0) }
-            : item;
-          store.put(next);
-          written.push(next);
-        }
-        return written;
-      });
+    async putLocal(items) {
+      return (await applyPlan({ newItems: items })).items;
     },
 
     /**
-     * 이 기기에서 고친 내용을 적는다. 화면이 들고 있던 사본이 아니라, 보관소에 지금 들어 있는
-     * 항목에 '고칠 칸'만 덧입힌다. 화면을 보는 사이 다른 기기의 변경이 들어와 있어도 그 변경을
-     * 옛 내용으로 덮어쓰지 않고, 수정 시각도 항상 지금 들어 있는 것보다 뒤가 된다.
-     *
-     * changes: [{ id, patch }]
-     *   patch 는 고칠 칸들, 또는 (지금 들어 있는 항목) => 고칠 칸들 | null 인 함수.
-     *   null 이면 그 항목은 건드리지 않는다.
-     * 지운 항목은 건드리지 않는다. 되살리거나 지우려면 patch 에 deletedAt 을 넣는다.
+     * 이 기기에서 고친 내용을 적는다. changes: [{ id, patch }] (applyPlan 의 plan.items 와 같다)
      * 돌려주는 값: 실제로 바뀐 항목들
      */
-    patchLocal(changes, nowMs = Date.now()) {
-      return write([ITEMS], async (tx) => {
-        const store = tx.objectStore(ITEMS);
-        const changed = [];
-        for (const change of changes) {
-          const stored = await request(store.get(change.id));
-          if (!stored) continue;
-          const patch = typeof change.patch === "function" ? change.patch(stored) : change.patch;
-          if (!patch) continue;
-          if (stored.deletedAt && !("deletedAt" in patch)) continue;
-          const result = editItem(stored, patch, nowMs);
-          if (!result.ok) continue;
-          store.put(result.item);
-          changed.push(result.item);
-        }
-        return changed;
-      });
-    },
-
-    /** 아직 서버에 올리지 못한 항목 */
-    async getDirty({ includeFailed = false } = {}) {
-      const rows = await request(db.transaction(ITEMS).objectStore(ITEMS).index("dirty").getAll(IDBKeyRange.only(1)));
-      return includeFailed ? rows : rows.filter((item) => !item.syncError);
-    },
-
-    async countPending() {
-      const rows = await request(db.transaction(ITEMS).objectStore(ITEMS).index("dirty").getAll(IDBKeyRange.only(1)));
-      let failed = 0;
-      for (const item of rows) if (item.syncError) failed += 1;
-      return { waiting: rows.length - failed, failed };
-    },
-
-    /**
-     * 서버에서 받은 줄을 반영하고, 어디까지 받았는지(cursor)를 같은 묶음 안에서 올린다.
-     * 이 기기에서 더 나중에 고친 항목은 덮어쓰지 않는다.
-     * full: '전체 다시 맞추기' 중이다. 서버의 줄을 번호와 상관없이 그대로 믿는다.
-     * 돌려주는 값: 실제로 바뀐 항목들
-     */
-    applyRemote(rows, { full = false } = {}) {
-      return write([ITEMS, META], async (tx) => {
-        const store = tx.objectStore(ITEMS);
-        const meta = tx.objectStore(META);
-        const changed = [];
-        let maxRev = 0;
-        for (const row of rows) {
-          const remote = fromRow(row);
-          if (remote.rev > maxRev) maxRev = remote.rev;
-          const local = await request(store.get(remote.id));
-          // 이미 더 새 번호의 줄을 알고 있다. 늦게 도착한 옛 답이므로 버린다.
-          if (local && !full && remote.rev < local.rev) continue;
-          if (local && !local.dirty && local.rev === remote.rev && local.updatedAt === remote.updatedAt) continue;
-          if (local && local.dirty && Date.parse(remote.editedAt) < Date.parse(local.editedAt)) {
-            if (local.rev !== remote.rev) {
-              const kept = { ...local, rev: remote.rev };
-              store.put(kept);
-              changed.push(kept);
-            }
-            continue;
-          }
-          store.put(remote);
-          changed.push(remote);
-        }
-        const cursor = Number(await request(meta.get("cursor"))) || 0;
-        if (maxRev > cursor) meta.put(maxRev, "cursor");
-        return changed;
-      });
-    },
-
-    /**
-     * 올리기가 끝난 뒤 정리한다. sent 는 올린 시점의 항목, accepted 는 서버가 받아들인 줄.
-     * 올리는 사이에 또 고친 항목은 '올릴 것' 표시를 그대로 둔다.
-     */
-    markPushed(sent, accepted) {
-      const byId = new Map(accepted.map((row) => [row.id, row]));
-      return write([ITEMS], async (tx) => {
-        const store = tx.objectStore(ITEMS);
-        const changed = [];
-        for (const before of sent) {
-          const row = byId.get(before.id);
-          if (!row) continue;
-          const local = await request(store.get(before.id));
-          if (!local) continue;
-          const rev = Number(row.rev) || local.rev;
-          const next =
-            local.editedAt === before.editedAt
-              ? {
-                  ...local,
-                  dirty: 0,
-                  syncError: null,
-                  rev,
-                  updatedAt: toIso(row.updated_at),
-                  editedAt: toIso(row.edited_at) || local.editedAt,
-                }
-              : { ...local, rev };
-          store.put(next);
-          changed.push(next);
-        }
-        return changed;
-      });
-    },
-
-    /** 올렸던 항목들 가운데, 그 뒤로 바뀌지 않은 채 아직 '올릴 것'으로 남아 있는 것 */
-    async stillWaiting(sent) {
-      const tx = db.transaction(ITEMS);
-      const store = tx.objectStore(ITEMS);
-      const waiting = [];
-      for (const before of sent) {
-        const local = await request(store.get(before.id));
-        if (local && local.dirty && local.editedAt === before.editedAt) waiting.push(before);
-      }
-      return waiting;
-    },
-
-    /**
-     * 서버가 "더 나중 수정이 이미 있다"며 받지 않았는데, 받기로도 정리되지 않은 항목을 정리한다.
-     * sent: 올렸던 시점의 항목들, rows: 그 항목들에 대해 서버가 지금 갖고 있는 줄들.
-     * - 서버의 줄이 더 나중 수정이면 서버의 줄로 바꾼다 (나중에 고친 쪽 우선).
-     * - 서버의 줄이 더 오래됐는데도 거절됐다면 이 기기의 시계가 많이 앞서 있는 것이다.
-     *   서버가 시각을 바로잡아 받아 줄 때까지 '올릴 것'으로 남긴다.
-     * - 서버에 그 줄이 없으면 올리지 못한 항목으로 표시한다.
-     * 올린 뒤 이 기기에서 또 고친 항목은 건드리지 않는다.
-     * 돌려주는 값: 실제로 바뀐 항목들
-     */
-    resolveRejected(sent, rows) {
-      const byId = new Map(rows.map((row) => [row.id, row]));
-      return write([ITEMS], async (tx) => {
-        const store = tx.objectStore(ITEMS);
-        const changed = [];
-        for (const before of sent) {
-          const local = await request(store.get(before.id));
-          if (!local || !local.dirty || local.editedAt !== before.editedAt) continue;
-          const row = byId.get(before.id);
-          let next;
-          if (!row) {
-            next = { ...local, syncError: "서버가 이 항목을 받지 않았습니다" };
-          } else {
-            const remote = fromRow(row);
-            if (Date.parse(remote.editedAt) >= Date.parse(local.editedAt)) next = remote;
-            else if (local.rev !== remote.rev) next = { ...local, rev: remote.rev };
-            else continue;
-          }
-          store.put(next);
-          changed.push(next);
-        }
-        return changed;
-      });
-    },
-
-    /** 서버가 받아 주지 않는 항목에 이유를 적어 둔다. 다시 고치면 지워진다. */
-    markFailed(before, message) {
-      return write([ITEMS], async (tx) => {
-        const store = tx.objectStore(ITEMS);
-        const local = await request(store.get(before.id));
-        if (!local || local.editedAt !== before.editedAt) return [];
-        const next = { ...local, syncError: String(message || "올리지 못했습니다") };
-        store.put(next);
-        return [next];
-      });
-    },
-
-    /**
-     * '전체 다시 맞추기'용. 서버에 없는 항목을 이 기기의 휴지통으로 옮긴다.
-     * 바로 없애지 않으므로, 잘못 옮겨졌다면 휴지통에서 되살릴 수 있다.
-     */
-    trashMissing(serverIds, nowIso) {
-      return write([ITEMS], async (tx) => {
-        const store = tx.objectStore(ITEMS);
-        const all = await request(store.getAll());
-        const changed = [];
-        for (const item of all) {
-          if (item.dirty || item.deletedAt || serverIds.has(item.id)) continue;
-          const next = { ...item, deletedAt: nowIso };
-          store.put(next);
-          changed.push(next);
-        }
-        return changed;
-      });
-    },
-
-    getMeta(key) {
-      return request(db.transaction(META).objectStore(META).get(key));
-    },
-
-    setMeta(key, value) {
-      return write([META], async (tx) => {
-        tx.objectStore(META).put(value, key);
-      });
+    async patchLocal(changes, nowMs = Date.now()) {
+      return (await applyPlan({ items: changes }, nowMs)).items;
     },
 
     close() {

@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 
+import { adoptFolders, FOLDER_CODEC, planCreate } from "../../js/core/folders.js";
 import { createItem, toRow } from "../../js/core/model.js";
 import { openStore } from "../../js/core/store.js";
 import { RemoteError } from "../../js/core/sync.js";
@@ -32,7 +33,21 @@ async function setup(t, options = {}) {
   const server = new FakeServer();
   const store = await openStore("user-1", { idb: new IDBFactory() });
   const win = options.win || fakeWindow();
-  const seen = { statuses: [], changed: [], refreshes: 0 };
+  const seen = { statuses: [], changed: [], folders: [], refreshes: 0 };
+  // 폴더 목록용 서버 (options.folders 가 참일 때만 함께 맞춘다)
+  const folderServer = new FakeServer();
+  const also = options.folders
+    ? [
+        {
+          name: "folders",
+          store: store.folders,
+          remote: folderServer.remote(),
+          codec: FOLDER_CODEC,
+          afterPull: () => adoptFolders(store),
+          onChanged: (rows) => seen.folders.push(...rows),
+        },
+      ]
+    : [];
   const hooks = {
     session: { user: { id: "user-1" } },
     refresh: async () => true,
@@ -50,6 +65,7 @@ async function setup(t, options = {}) {
     lockName: options.lockName,
     win,
     sessionWaitMs: options.sessionWaitMs,
+    also,
   });
   t.after(() => {
     controller.stop();
@@ -60,7 +76,7 @@ async function setup(t, options = {}) {
     await store.putLocal([item]);
     return item;
   };
-  return { server, store, win, seen, hooks, controller, add };
+  return { server, folderServer, store, win, seen, hooks, controller, add };
 }
 
 test("시작하면 한 번 맞추고, 결과와 상태를 알린다", async (t) => {
@@ -332,4 +348,130 @@ test("멈춘 뒤에는 아무것도 하지 않고, 기다리던 요청은 풀어
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.equal(server.calls.pull, pulls);
   assert.equal(seen.statuses.length, statuses);
+});
+
+// ------------------------------------------------------------ 폴더 목록을 함께 맞추기
+
+const tableMissing = () => new RemoteError("setup", "데이터베이스 준비가 아직 끝나지 않았습니다", { status: 404, code: "PGRST205" });
+
+test("폴더 목록: 항목 다음에 함께 맞추고, 받은 변경을 따로 알린다", async (t) => {
+  const { server, folderServer, store, seen, controller, add } = await setup(t, { folders: true });
+  await add("https://a.example/");
+  await store.applyPlan(planCreate({ items: [], folders: [] }, { name: "읽을거리" }).plan);
+  // 다른 기기가 올려 둔 폴더
+  await folderServer.remote().push([{ id: "f0000000-0000-8000-8000-000000000001", path: "자연", sort_order: null, created_at: "2026-12-01T00:00:00.000Z", edited_at: "2026-12-01T00:00:00.000Z", deleted_at: null }]);
+
+  const result = await controller.start();
+  assert.deepEqual(result, { outcome: "done", stats: { pulled: 1, pushed: 1, failed: 0, trashed: 0 } }, "결과 숫자는 항목의 것이다");
+  assert.equal(server.rows.size, 1);
+  assert.deepEqual([...folderServer.rows.values()].map((row) => row.path).sort(), ["읽을거리", "자연"]);
+  assert.deepEqual(controller.status.missing, []);
+  assert.equal(controller.status.phase, "idle");
+  assert.equal(controller.status.waiting, 0);
+  assert.ok(seen.folders.some((row) => row.path === "자연"), "받은 폴더를 알린다");
+  assert.ok(seen.changed.every((item) => "url" in item), "항목 알림에는 항목만 들어 있다");
+  assert.equal(await store.folders.getMeta("ready"), true);
+});
+
+test("폴더 목록: 서버에 표가 아직 없으면 그것만 건너뛰고 항목은 평소대로 맞춘다", async (t) => {
+  const { server, folderServer, store, win, controller } = await setup(t, { folders: true });
+  folderServer.always = tableMissing();
+  const item = createItem({ url: "https://a.example/", title: "a", folder: "개발" }).item;
+  await store.putLocal([item]);
+  assert.equal((await store.folders.getDirty()).length, 1, "항목을 넣은 폴더가 올릴 것으로 기다린다");
+
+  const result = await controller.start();
+  assert.equal(result.outcome, "done");
+  assert.equal(server.rows.size, 1, "항목은 올라갔다");
+  assert.equal(controller.status.phase, "idle");
+  assert.deepEqual(controller.status.missing, ["folders"]);
+  assert.equal(controller.status.waiting, 0, "표가 없는 동안 폴더의 '올릴 것'은 세지 않는다");
+  assert.equal(controller.status.failed, 0);
+  assert.equal((await store.folders.getDirty()).length, 1, "폴더 변경은 기기에 남아 있다");
+  assert.equal(folderServer.rows.size, 0);
+
+  // 표가 생기면(SQL 을 다시 실행하면) 다음 맞추기에서 올라간다
+  folderServer.always = null;
+  assert.equal((await controller.request()).outcome, "done");
+  assert.deepEqual(controller.status.missing, []);
+  assert.deepEqual([...folderServer.rows.values()].map((row) => row.path), ["개발"]);
+  assert.equal((await store.folders.getDirty()).length, 0);
+  assert.equal(await store.folders.getMeta("ready"), true);
+
+  // 한 번 맞춘 뒤로는, 연결이 없을 때 만든 폴더도 '올릴 것'으로 센다
+  win.navigator.onLine = false;
+  await store.applyPlan(planCreate({ items: [], folders: [] }, { name: "새 폴더" }).plan);
+  await controller.request();
+  assert.equal(controller.status.phase, "offline");
+  assert.equal(controller.status.waiting, 1);
+
+  // 표가 다시 사라지면 다시 건너뛴다
+  win.navigator.onLine = true;
+  folderServer.always = tableMissing();
+  assert.equal((await controller.request()).outcome, "done");
+  assert.deepEqual(controller.status.missing, ["folders"]);
+  assert.equal(controller.status.waiting, 0);
+  assert.equal(await store.folders.getMeta("ready"), false);
+});
+
+test("폴더 목록: 표가 없는 동안에는 예전 폴더를 자동으로 등록하지 않는다", async (t) => {
+  const { server, folderServer, store, controller } = await setup(t, { folders: true });
+  // 옛 판의 앱이 올려 둔 항목 (폴더 줄 없음)
+  await server.remote().push([toRow(createItem({ url: "https://old.example/", title: "옛 글", folder: "옛 폴더" }).item)]);
+  folderServer.always = tableMissing();
+  await controller.start();
+  assert.equal((await store.all()).length, 1);
+  assert.deepEqual(await store.folders.all(), [], "서버의 폴더 목록을 모르는 채로는 등록하지 않는다");
+
+  folderServer.always = null;
+  await controller.request();
+  assert.deepEqual((await store.folders.all()).map((row) => [row.path, row.dirty]), [["옛 폴더", 0]]);
+  assert.equal(folderServer.rows.size, 1);
+});
+
+test("폴더 목록: 표가 없는 것 말고 다른 문제는 맞추기 실패로 알리고 다시 시도한다", async (t) => {
+  const { server, folderServer, controller, add } = await setup(t, { folders: true });
+  await add("https://a.example/");
+  folderServer.fail(new RemoteError("server", "서버에 문제가 생겼습니다", { status: 500 }));
+  const result = await controller.start();
+  assert.equal(result.outcome, "failed");
+  assert.equal(controller.status.phase, "error");
+  assert.deepEqual(controller.status.missing, []);
+  assert.equal(server.rows.size, 1, "항목은 이미 올라갔다");
+  assert.equal((await controller.request()).outcome, "done");
+  assert.equal(controller.status.phase, "idle");
+});
+
+test("폴더 목록: 로그인 정보가 오래됐다는 답을 받으면 새로 받아 다시 맞춘다", async (t) => {
+  const { folderServer, store, seen, controller } = await setup(t, { folders: true });
+  await store.applyPlan(planCreate({ items: [], folders: [] }, { name: "읽을거리" }).plan);
+  folderServer.fail(new RemoteError("auth", "로그인이 필요합니다", { status: 401 }));
+  const result = await controller.start();
+  assert.equal(result.outcome, "done");
+  assert.equal(seen.refreshes, 1);
+  assert.equal(folderServer.rows.size, 1);
+});
+
+test("폴더 목록: '전체 다시 맞추기'와 '다시 시도'가 폴더에도 적용된다", async (t) => {
+  const { folderServer, store, controller } = await setup(t, { folders: true });
+  await store.applyPlan(planCreate({ items: [], folders: [] }, { name: "읽을거리" }).plan);
+  await controller.start();
+  assert.equal(folderServer.rows.size, 1);
+
+  // 서버가 거절한 폴더 줄은 '다시 시도'에서만 다시 올린다
+  await store.applyPlan(planCreate({ items: [], folders: [] }, { name: "거절될 폴더" }).plan);
+  folderServer.rejectRow = (row) => row.path === "거절될 폴더";
+  await controller.request();
+  assert.equal(controller.status.failed, 1);
+  folderServer.rejectRow = null;
+  await controller.request();
+  assert.equal(folderServer.rows.size, 1, "보통의 맞추기는 거절된 것을 다시 올리지 않는다");
+  await controller.request({ includeFailed: true });
+  assert.equal(folderServer.rows.size, 2);
+  assert.equal(controller.status.failed, 0);
+
+  // 전체 다시 맞추기: 서버에 없는 폴더 줄은 지운 것으로 본다
+  folderServer.rows.clear();
+  await controller.request({ full: true });
+  assert.ok((await store.folders.all()).every((row) => row.deletedAt), "서버에 없는 폴더 줄은 지운 것으로 표시된다");
 });

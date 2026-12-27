@@ -49,8 +49,11 @@ after(async () => {
 
 // ------------------------------------------------------------ 도우미
 
+// 사람에게 보여 줄 선명한 그림이 필요할 때만 SHOT_SCALE=2 로 돌린다 (평소에는 1).
+const SHOT_SCALE = Number(process.env.SHOT_SCALE) || 1;
+
 async function device(options = {}) {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 860 }, deviceScaleFactor: 1, ...options });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 }, deviceScaleFactor: SHOT_SCALE, ...options });
   const page = await newPage(context);
   return { context, page };
 }
@@ -93,13 +96,33 @@ async function waitTitles(page, expected, message) {
   }
 }
 
+/**
+ * 편집 창의 폴더 고르는 칸에서 폴더를 고른다.
+ * 아직 없는 폴더는 사용자가 하듯 '새 폴더' 단추로 윗단계부터 만든다.
+ */
+async function chooseFolder(page, path) {
+  const steps = path.split("/");
+  for (let i = 1; i <= steps.length; i += 1) {
+    const at = steps.slice(0, i).join("/");
+    const exists = await page.$eval("#editorFolder", (select, value) => [...select.options].some((o) => o.value === value), at);
+    if (exists) continue;
+    await page.click("#editorNewFolder");
+    await page.waitForSelector("#askDialog[open]");
+    await page.fill("#askInput", steps[i - 1]);
+    await page.selectOption("#askSelect", { value: steps.slice(0, i - 1).join("/") });
+    await page.click("#askOk");
+    await closed(page, "askDialog");
+  }
+  await page.selectOption("#editorFolder", { value: path });
+}
+
 async function add(page, fields) {
   const fab = await page.isVisible("#fab");
   await page.click(fab ? "#fab" : "#addButton");
   await page.waitForSelector("#editorDialog[open]");
   await page.fill("#editorUrl", fields.url);
   if (fields.title !== undefined) await page.fill("#editorItemTitle", fields.title);
-  if (fields.folder !== undefined) await page.fill("#editorFolder", fields.folder);
+  if (fields.folder !== undefined) await chooseFolder(page, fields.folder);
   if (fields.tags !== undefined) await page.fill("#editorTags", fields.tags);
   if (fields.note !== undefined) await page.fill("#editorNote", fields.note);
   if (fields.reading) await page.check("#editorReading");
@@ -161,6 +184,71 @@ async function rows(user, columns = "title, folder, tags, is_reading, deleted_at
   return result.rows;
 }
 
+/** 서버의 폴더 목록: [{ path, sort_order, deleted }] 경로의 글자 순 */
+async function folderRows(user, pool = db.pool) {
+  const result = await pool.query(
+    "select path, sort_order, deleted_at is not null as deleted from public.storage_folders where user_id = $1",
+    [user.id],
+  );
+  return result.rows.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+}
+
+async function waitFolders(user, predicate, message, pool = db.pool) {
+  const until = Date.now() + 15000;
+  let last = [];
+  while (Date.now() < until) {
+    last = await folderRows(user, pool);
+    if (predicate(last)) return last;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  assert.fail(`${message}: ${JSON.stringify(last)}`);
+}
+
+/** 서버에 살아 있는 폴더의 경로들 (경로 순) */
+const livePaths = (list) => list.filter((row) => !row.deleted).map((row) => row.path);
+
+// ---- 폴더 관리 창을 다루는 도우미
+
+async function openFolders(page) {
+  if (await page.isVisible("#navToggle")) await page.click("#navToggle");
+  await page.click("#folderManageButton");
+  await page.waitForSelector("#foldersDialog[open]");
+}
+
+async function closeFolders(page) {
+  await page.click("#foldersDialog [data-close]");
+  await closed(page, "foldersDialog");
+}
+
+/** 폴더 관리 창에 보이는 폴더들: 위에서부터 ["개발", "개발/웹", …] */
+const managed = (page) => page.$$eval("#foldersTree .fm-item", (nodes) => nodes.map((n) => n.dataset.path));
+
+/** 왼쪽 메뉴에 지금 보이는 폴더 이름들 (접힌 폴더의 아래는 보이지 않는다) */
+const navFolders = (page) => page.$$eval("#navFolders .nav-label", (nodes) => nodes.map((n) => n.textContent));
+
+/** 폴더 관리 창에서 지금 고른 폴더의 경로 (없으면 null) */
+const pickedFolder = (page) => page.evaluate(() => document.querySelector("#foldersTree .fm-item.selected")?.dataset.path ?? null);
+
+/** 폴더 관리 창에서 폴더를 눌러 고른 뒤, 창 아래쪽의 단추를 누른다. act: rename | move | child | up | down | delete */
+async function folderAct(page, path, act) {
+  if ((await pickedFolder(page)) !== path) {
+    await page.locator(`#foldersTree .fm-item[data-path="${path}"] .fm-row`).click();
+    await page.waitForFunction((want) => document.querySelector("#foldersTree .fm-item.selected")?.dataset.path === want, path);
+  }
+  await page.click(`#foldersActions [data-act="${act}"]`);
+}
+
+/** 폴더 관리 창에서 새 폴더를 만든다. parent 를 주면 그 폴더 아래에 만든다. */
+async function makeFolder(page, name, parent = "") {
+  if (parent) await folderAct(page, parent, "child");
+  else await page.click("#foldersNew");
+  await page.waitForSelector("#askDialog[open]");
+  assert.equal(await page.inputValue("#askSelect"), parent, "만들 위치가 미리 골라져 있다");
+  await page.fill("#askInput", name);
+  await page.click("#askOk");
+  await closed(page, "askDialog");
+}
+
 async function waitRowsWith(user, columns, predicate, message) {
   const until = Date.now() + 15000;
   let last = [];
@@ -211,7 +299,7 @@ test("저장, 고치기, 읽을거리, 지우기와 실행 취소가 서버까�
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await login(page, user);
 
-  await add(page, { url: "react.dev/learn?utm_source=x", title: "React 배우기", folder: " 개발 / 웹 ", tags: "React, #프런트, react", note: "훅부터" });
+  await add(page, { url: "react.dev/learn?utm_source=x", title: "React 배우기", folder: "개발/웹", tags: "React, #프런트, react", note: "훅부터" });
   await waitTitles(page, ["React 배우기"]);
   let saved = await waitRows(user, (r) => r.length === 1, "서버에 한 줄");
   assert.deepEqual(saved[0], { title: "React 배우기", folder: "개발/웹", tags: ["React", "프런트"], is_reading: false, deleted: false, url: "https://react.dev/learn" });
@@ -436,13 +524,46 @@ test("즐겨찾기 파일 가져오기, 찾기, 폴더와 태그, 여러 개 선
   assert.equal(await page.inputValue("#editorFolder"), "Edge/즐겨찾기 모음/개발");
   await page.click("#editorDialog [data-close]");
 
-  // 폴더 이름 바꾸기
-  await page.click("#folderRenameButton");
-  await page.fill("#askInput", "개발/웹");
+  // 보고 있는 폴더에서 폴더 관리 창을 열면 그 폴더가 골라져 있다. 이름을 바꾸면 보고 있던 화면도 따라간다.
+  await page.click("#folderManageHere");
+  await page.waitForSelector("#foldersDialog[open]");
+  assert.deepEqual(await managed(page), ["Edge", "Edge/즐겨찾기 모음", "Edge/즐겨찾기 모음/개발"]);
+  assert.equal(await pickedFolder(page), "Edge/즐겨찾기 모음/개발");
+  assert.equal(await page.textContent("#foldersPicked"), "고른 폴더: Edge / 즐겨찾기 모음 / 개발");
+  await page.click('#foldersActions [data-act="rename"]');
+  await page.waitForSelector("#askDialog[open]");
+  assert.equal(await page.inputValue("#askInput"), "개발", "지금 이름이 미리 들어가 있다");
+  await page.fill("#askInput", "웹");
   await page.click("#askOk");
+  await closed(page, "askDialog");
+  assert.match(await page.textContent("#foldersNotice"), /'개발' 폴더의 이름을 '웹'\(으\)로 바꿨습니다/);
+  await page.waitForFunction(() => document.querySelector("#listTitle").textContent === "Edge / 즐겨찾기 모음 / 웹");
+  await waitRows(user, (r) => r.some((x) => x.folder === "Edge/즐겨찾기 모음/웹"), "폴더 이름이 서버에");
+
+  // 맨 위에 새 폴더를 만들고, 그 아래로 옮긴다
+  await makeFolder(page, "개발");
+  await folderAct(page, "Edge/즐겨찾기 모음/웹", "move");
+  await page.waitForSelector("#askDialog[open]");
+  assert.equal(await page.inputValue("#askSelect"), "Edge/즐겨찾기 모음", "지금 있는 자리가 미리 골라져 있다");
+  assert.deepEqual(
+    await page.$$eval("#askSelect option", (n) => n.map((x) => x.value)),
+    ["", "개발", "Edge", "Edge/즐겨찾기 모음"],
+    "자기 자신과 그 아래 폴더로는 옮길 수 없다",
+  );
+  await page.selectOption("#askSelect", { value: "개발" });
+  await page.click("#askOk");
+  await closed(page, "askDialog");
   await page.waitForFunction(() => document.querySelector("#listTitle").textContent === "개발 / 웹");
+  assert.deepEqual(await managed(page), ["개발", "개발/웹", "Edge", "Edge/즐겨찾기 모음"]);
+  await closeFolders(page);
   await waitTitles(page, ["CSS 그리드"]);
-  await waitRows(user, (r) => r.some((x) => x.folder === "개발/웹"), "폴더 이름이 서버에");
+  await waitRows(user, (r) => r.some((x) => x.folder === "개발/웹"), "옮긴 폴더가 서버에");
+  // 비게 된 폴더도 직접 지우기 전까지 남는다
+  await waitFolders(
+    user,
+    (list) => JSON.stringify(livePaths(list)) === JSON.stringify(["Edge", "Edge/즐겨찾기 모음", "개발", "개발/웹"]),
+    "폴더 목록이 서버에",
+  );
 
   // 찾기
   await page.click(".brand");
@@ -474,10 +595,36 @@ test("즐겨찾기 파일 가져오기, 찾기, 폴더와 태그, 여러 개 선
   await page.click("#list .item:nth-child(1)");
   await page.click("#list .item:nth-child(2)");
   assert.equal(await page.textContent("#bulkCount"), "2개 선택");
+  // 옮길 폴더는 있는 폴더 가운데서 고른다. 그 자리에서 새 폴더를 만들어 옮길 수도 있다.
   await page.click("#bulkMove");
+  await page.waitForSelector("#askDialog[open]");
+  assert.deepEqual(await page.$$eval("#askSelect option", (n) => n.map((x) => x.textContent)), [
+    "폴더 없음",
+    "개발",
+    "개발 / 웹",
+    "Edge",
+    "Edge / 즐겨찾기 모음",
+    "＋ 새 폴더 만들기…",
+  ]);
+  await page.selectOption("#askSelect", { label: "＋ 새 폴더 만들기…" });
+  await page.click("#askOk");
+  await page.waitForSelector("#askInput:visible");
   await page.fill("#askInput", "나중에");
   await page.click("#askOk");
+  await closed(page, "askDialog");
   await waitRows(user, (r) => r.filter((x) => x.folder === "나중에").length === 2, "두 개가 폴더로");
+  assert.match(await page.textContent("#toasts"), /2개를 '나중에'\(으\)로 옮겼습니다/);
+
+  // 있는 폴더를 골라 옮긴다
+  await page.click("#selectButton");
+  await page.click("#list .item:nth-child(1)");
+  await page.click("#bulkMove");
+  await page.waitForSelector("#askDialog[open]");
+  await page.selectOption("#askSelect", { value: "개발/웹" });
+  await page.click("#askOk");
+  await closed(page, "askDialog");
+  await waitRows(user, (r) => r.filter((x) => x.folder === "나중에").length === 1, "하나가 있는 폴더로");
+  await page.waitForFunction(() => document.querySelector("#toasts").textContent.includes("1개를 '개발 / 웹'(으)로 옮겼습니다"));
 
   await page.click('#navViews [data-view="all"]');
   await page.click("#selectButton");
@@ -500,6 +647,14 @@ test("내보낸 파일에 내용이 들어 있고, 백업 파일은 빈 보관�
   await add(page, { url: "https://example.com/b", title: "둘째" });
   await waitRows(user, (r) => r.length === 2, "두 줄");
 
+  // 빈 폴더를 하나 만들고, 그 폴더를 맨 위에 둔다
+  await openFolders(page);
+  await makeFolder(page, "빈 폴더");
+  await waitManaged(page, ["개발", "개발/웹", "빈 폴더"]);
+  await folderAct(page, "빈 폴더", "up");
+  await waitManaged(page, ["빈 폴더", "개발", "개발/웹"]);
+  await closeFolders(page);
+
   await page.click("#settingsButton");
   const [htmlFile] = await Promise.all([page.waitForEvent("download"), page.click("#exportHtmlButton")]);
   assert.match(htmlFile.suggestedFilename(), /^gaegol-storage-\d{4}-\d{2}-\d{2}\.html$/);
@@ -507,12 +662,19 @@ test("내보낸 파일에 내용이 들어 있고, 백업 파일은 빈 보관�
   assert.match(html, /NETSCAPE-Bookmark-file-1/);
   assert.match(html, /<H3>개발<\/H3>/);
   assert.match(html, /HREF="https:\/\/example\.com\/a"[^>]*TAGS="a,b">따옴표 &quot;와&quot; &lt;꺾쇠&gt;<\/A>/);
+  assert.ok(html.includes("<H3>빈 폴더</H3>"), "빈 폴더도 파일에 들어간다");
+  assert.ok(html.indexOf("<H3>빈 폴더</H3>") < html.indexOf("<H3>개발</H3>"), "직접 정한 순서대로 적힌다");
 
   const [jsonFile] = await Promise.all([page.waitForEvent("download"), page.click("#exportJsonButton")]);
   const backupText = await readFile(await jsonFile.path(), "utf8");
   const backup = JSON.parse(backupText);
   assert.equal(backup.app, "gaegol-storage");
   assert.equal(backup.items.length, 2);
+  assert.deepEqual(backup.folders, [
+    { path: "개발", sortOrder: 1 },
+    { path: "개발/웹", sortOrder: null },
+    { path: "빈 폴더", sortOrder: 0 },
+  ]);
   await context.close();
 
   // 다른 계정(빈 보관함)에 백업을 넣는다
@@ -522,13 +684,41 @@ test("내보낸 파일에 내용이 들어 있고, 백업 파일은 빈 보관�
   await second.page.setInputFiles("#importFile", { name: "backup.json", mimeType: "application/json", buffer: Buffer.from(backupText) });
   await second.page.waitForSelector("#importDialog[open]");
   assert.equal(await second.page.isHidden("#importPrefixField"), true);
+  assert.match(await second.page.textContent("#importSummary"), /되살릴 폴더\s*3개/);
   await second.page.click("#importConfirm");
   await closed(second.page, "importDialog");
+  assert.match(await second.page.textContent("#toasts"), /2개를 가져오고, 폴더 3개를 되살렸습니다/);
   const restored = await waitRows(other, (r) => r.length === 2, "백업이 서버에");
   assert.deepEqual(restored.map((r) => [r.title, r.folder, r.tags, r.is_reading]), [
     ['따옴표 "와" <꺾쇠>', "개발/웹", ["a", "b"], true],
     ["둘째", "", [], false],
   ]);
+  // 빈 폴더와 폴더 순서도 돌아온다
+  const restoredFolders = await waitFolders(other, (list) => list.length === 3, "폴더 목록이 서버에");
+  assert.deepEqual(restoredFolders.map((row) => [row.path, row.sort_order, row.deleted]), [
+    ["개발", 1, false],
+    ["개발/웹", null, false],
+    ["빈 폴더", 0, false],
+  ]);
+  assert.deepEqual(await navFolders(second.page), ["빈 폴더", "개발"]);
+
+  // 같은 백업을 다시 넣으면 넣을 것이 없다
+  await second.page.setInputFiles("#importFile", { name: "backup.json", mimeType: "application/json", buffer: Buffer.from(backupText) });
+  await second.page.waitForSelector("#importDialog[open]");
+  assert.doesNotMatch(await second.page.textContent("#importSummary"), /되살릴 폴더/);
+  assert.equal(await second.page.isDisabled("#importConfirm"), true);
+  await second.page.click("#importDialog .dialog-foot [data-close]");
+  await closed(second.page, "importDialog");
+
+  // 폴더만 든 백업
+  const onlyFolders = JSON.stringify({ app: "gaegol-storage", version: 1, items: [], folders: [{ path: "폴더만/하나", sortOrder: null }] });
+  await second.page.setInputFiles("#importFile", { name: "folders.json", mimeType: "application/json", buffer: Buffer.from(onlyFolders) });
+  await second.page.waitForSelector("#importDialog[open]");
+  assert.match(await second.page.textContent("#importSummary"), /되살릴 폴더\s*1개/);
+  await second.page.click("#importConfirm");
+  await closed(second.page, "importDialog");
+  await second.page.waitForFunction(() => document.querySelector("#toasts").textContent.includes("폴더 1개를 되살렸습니다"));
+  await waitFolders(other, (list) => livePaths(list).join() === "개발,개발/웹,빈 폴더,폴더만,폴더만/하나", "폴더만 든 백업이 서버에");
 
   // 엉뚱한 파일
   await second.page.setInputFiles("#importFile", { name: "x.json", mimeType: "application/json", buffer: Buffer.from('{"app":"other"}') });
@@ -1021,6 +1211,761 @@ test("다른 창에서 다른 계정으로 로그인하면 이 창도 그 계정
   await context.close();
 });
 
+/** 폴더 관리 창에 폴더들이 이 순서로 보일 때까지 기다린다 */
+async function waitManaged(page, expected) {
+  try {
+    await page.waitForFunction(
+      (want) => JSON.stringify([...document.querySelectorAll("#foldersTree .fm-item")].map((n) => n.dataset.path)) === JSON.stringify(want),
+      expected,
+      { timeout: 15000 },
+    );
+  } catch {
+    assert.deepEqual(await managed(page), expected);
+  }
+}
+
+test("폴더 관리: 직접 만든 빈 폴더와 순서가 다른 기기에도 그대로 나타나고, 이름 바꾸기와 삭제가 항목까지 반영된다", async () => {
+  const user = freshUser();
+  const mac = await device({ acceptDownloads: true });
+  await login(mac.page, user);
+  await phase(mac.page, "idle");
+  assert.match(await mac.page.textContent("#navFolders"), /아직 폴더가 없습니다/);
+
+  await openFolders(mac.page);
+  assert.equal(await mac.page.isVisible("#foldersEmpty"), true);
+  assert.equal(await mac.page.isHidden("#foldersSetup"), true, "서버가 준비돼 있으면 준비 안내는 뜨지 않는다");
+
+  // 이름이 비었거나 빗금이 들어 있으면 창을 닫지 않고 까닭을 알려 준다. 앞뒤 빈칸은 다듬는다.
+  await mac.page.click("#foldersNew");
+  await mac.page.waitForSelector("#askDialog[open]");
+  await mac.page.click("#askOk");
+  assert.match(await mac.page.textContent("#askError"), /폴더 이름을 넣어 주세요/);
+  await mac.page.fill("#askInput", "개발/웹");
+  await mac.page.click("#askOk");
+  assert.match(await mac.page.textContent("#askError"), /빗금\(\/\)을 쓸 수 없습니다\. 다른 폴더 안에 만들려면 아래 '만들 위치'에서 그 폴더를 골라 주세요/);
+  await mac.page.fill("#askInput", "  개발  ");
+  await mac.page.click("#askOk");
+  await closed(mac.page, "askDialog");
+  await waitManaged(mac.page, ["개발"]);
+  assert.match(await mac.page.textContent("#foldersNotice"), /'개발' 폴더를 만들었습니다/);
+  // 방금 만든 폴더가 골라져 있고, 창 아래쪽에 그 폴더로 할 일이 보인다
+  assert.equal(await pickedFolder(mac.page), "개발");
+  const buttonsAt = await mac.page.locator('#foldersActions [data-act="up"]').boundingBox();
+
+  // 같은 자리에 같은 이름은 만들 수 없다
+  await mac.page.click("#foldersNew");
+  await mac.page.waitForSelector("#askDialog[open]");
+  await mac.page.fill("#askInput", "개발");
+  await mac.page.click("#askOk");
+  assert.match(await mac.page.textContent("#askError"), /같은 이름의 폴더가 이미 있습니다/);
+  await mac.page.click("#askCancel");
+  await closed(mac.page, "askDialog");
+
+  await makeFolder(mac.page, "여행");
+  await makeFolder(mac.page, "가계");
+  await makeFolder(mac.page, "웹", "개발");
+  await waitManaged(mac.page, ["가계", "개발", "개발/웹", "여행"]);
+  // 넓은 화면에서는 창 높이가 정해져 있어, 폴더가 늘고 알림이 바뀌어도 아래쪽 단추가 움직이지 않는다
+  assert.deepEqual(await mac.page.locator('#foldersActions [data-act="up"]').boundingBox(), buttonsAt);
+
+  // 순서를 직접 정한다: 여행을 맨 위로
+  await folderAct(mac.page, "여행", "up");
+  await waitManaged(mac.page, ["가계", "여행", "개발", "개발/웹"]);
+  await folderAct(mac.page, "여행", "up");
+  await waitManaged(mac.page, ["여행", "가계", "개발", "개발/웹"]);
+  assert.equal(await mac.page.isDisabled('#foldersActions [data-act="up"]'), true, "맨 위에서는 더 올릴 수 없다");
+  assert.equal(await mac.page.isDisabled('#foldersActions [data-act="down"]'), false);
+  assert.equal(await mac.page.isVisible("#foldersResetOrder"), true);
+  await mac.page.screenshot({ path: OUT + "desktop-folders.png" });
+  await closeFolders(mac.page);
+  assert.deepEqual(await navFolders(mac.page), ["여행", "가계", "개발"]);
+
+  // 항목 없이 빈 폴더만 있어도 내보낼 수 있고, 알림은 폴더 수로 말한다 ("0개를 내보냈습니다"가 아니다)
+  await mac.page.click("#settingsButton");
+  const [onlyFolders] = await Promise.all([mac.page.waitForEvent("download"), mac.page.click("#exportJsonButton")]);
+  assert.equal(JSON.parse(await readFile(await onlyFolders.path(), "utf8")).folders.length, 4);
+  await mac.page.waitForFunction(() => document.querySelector("#toasts").textContent.includes("폴더 4개를 파일로 내보냈습니다"));
+  await mac.page.click("#settingsDialog [data-close]");
+  await closed(mac.page, "settingsDialog");
+  await waitFolders(
+    user,
+    (list) =>
+      JSON.stringify(list) ===
+      JSON.stringify([
+        { path: "가계", sort_order: 1, deleted: false },
+        { path: "개발", sort_order: 2, deleted: false },
+        { path: "개발/웹", sort_order: null, deleted: false },
+        { path: "여행", sort_order: 0, deleted: false },
+      ]),
+    "폴더 목록과 순서가 서버에",
+  );
+
+  // 다른 기기(휴대폰): 항목이 하나도 없어도 같은 폴더가 같은 순서로 보인다
+  const phone = await device({ viewport: { width: 412, height: 915 }, isMobile: true, hasTouch: true });
+  await login(phone.page, user);
+  await phase(phone.page, "idle");
+  await phone.page.click("#navToggle");
+  await phone.page.waitForSelector("#sidebar.open");
+  await phone.page.waitForFunction(() => document.querySelectorAll("#navFolders .nav-label").length === 3);
+  assert.deepEqual(await navFolders(phone.page), ["여행", "가계", "개발"]);
+  await phone.page.click("#folderManageButton");
+  await phone.page.waitForSelector("#foldersDialog[open]");
+  assert.equal(await phone.page.evaluate(() => document.querySelector("#sidebar").classList.contains("open")), false, "관리 창을 열면 메뉴는 닫힌다");
+  assert.deepEqual(await managed(phone.page), ["여행", "가계", "개발", "개발/웹"]);
+  assert.equal(await phone.page.isHidden("#foldersActions"), true, "고른 폴더가 없으면 단추 줄은 보이지 않는다");
+  await phone.page.click('#foldersTree .fm-item[data-path="개발"] .fm-row');
+  await phone.page.waitForSelector("#foldersActions:not([hidden])");
+  await phone.page.waitForTimeout(200);
+  await phone.page.screenshot({ path: OUT + "phone-folders.png" });
+  const actions = await phone.page.locator("#foldersActions .btn").evaluateAll((nodes) =>
+    nodes.map((n) => {
+      const box = n.getBoundingClientRect();
+      return box.left >= 0 && box.right <= window.innerWidth && box.bottom <= window.innerHeight && box.height >= 40;
+    }),
+  );
+  assert.deepEqual(actions, [true, true, true, true, true, true], "휴대폰에서도 단추 여섯 개가 화면 안에 누를 만한 크기로 보인다");
+  // 고른 폴더를 다시 누르면 고르기가 풀린다
+  await phone.page.click('#foldersTree .fm-item[data-path="개발"] .fm-row');
+  await phone.page.waitForSelector("#foldersActions", { state: "hidden" });
+  await closeFolders(phone.page);
+
+  // 휴대폰에서 빈 폴더에 항목을 넣는다. 폴더는 글자로 적지 않고 있는 폴더 가운데서 고른다.
+  await phone.page.click("#fab");
+  await phone.page.waitForSelector("#editorDialog[open]");
+  assert.deepEqual(await phone.page.$$eval("#editorFolder option", (n) => n.map((x) => x.textContent)), ["폴더 없음", "여행", "가계", "개발", "개발 / 웹"]);
+  await phone.page.fill("#editorUrl", "https://example.com/in-folder");
+  await phone.page.fill("#editorItemTitle", "폴더에 넣은 글");
+  await phone.page.selectOption("#editorFolder", { value: "개발/웹" });
+  await phone.page.click("#editorSave");
+  await closed(phone.page, "editorDialog");
+  await waitRows(user, (r) => r.length === 1 && r[0].folder === "개발/웹", "항목이 서버에");
+  await phone.page.click("#navToggle");
+  await phone.page.click('#navFolders [data-toggle="개발"]');
+  await phone.page.click('#navFolders [data-folder="개발/웹"]');
+  await waitTitles(phone.page, ["폴더에 넣은 글"]);
+
+  // 맥이 받으면 폴더에 든 항목 수가 보인다 (윗단계 폴더는 아래 폴더의 항목까지 센다)
+  await syncNow(mac.page);
+  await waitTitles(mac.page, ["폴더에 넣은 글"]);
+  await openFolders(mac.page);
+  assert.deepEqual(await mac.page.$$eval("#foldersTree .fm-count", (n) => n.map((x) => x.textContent)), ["비어 있음", "비어 있음", "항목 1", "항목 1"]);
+
+  // 이름 바꾸기: 같은 자리에 있는 이름으로는 바꿀 수 없고, 합치는 방법을 알려 준다
+  await folderAct(mac.page, "개발", "rename");
+  await mac.page.waitForSelector("#askDialog[open]");
+  await mac.page.fill("#askInput", "가계");
+  await mac.page.click("#askOk");
+  assert.match(await mac.page.textContent("#askError"), /같은 이름의 폴더가 이미 있습니다\. 두 폴더를 합치려면/);
+  await mac.page.fill("#askInput", "코딩");
+  await mac.page.click("#askOk");
+  await closed(mac.page, "askDialog");
+  // 이름만 바꾼 폴더는 정해 둔 자리(세 번째)를 지키고, 아래 폴더와 항목이 따라간다
+  await waitManaged(mac.page, ["여행", "가계", "코딩", "코딩/웹"]);
+  assert.equal(await pickedFolder(mac.page), "코딩");
+  await waitRows(user, (r) => r[0].folder === "코딩/웹", "항목의 폴더가 서버에");
+  await waitFolders(
+    user,
+    (list) =>
+      JSON.stringify(livePaths(list)) === JSON.stringify(["가계", "여행", "코딩", "코딩/웹"]) &&
+      list.filter((row) => row.deleted).map((row) => row.path).join() === "개발,개발/웹",
+    "바뀐 폴더 목록이 서버에",
+  );
+
+  // 휴대폰은 옛 이름의 폴더를 보고 있었다. 받고 나면 그 폴더가 없으므로 전체 보기로 돌아가고, 항목은 새 폴더에 있다.
+  await syncNow(phone.page);
+  await phone.page.waitForFunction(() => document.querySelector("#listTitle").textContent === "전체");
+  await waitTitles(phone.page, ["폴더에 넣은 글"]);
+  assert.match(await phone.page.textContent("#list .item-meta"), /코딩 \/ 웹/);
+  await phone.page.click("#navToggle");
+  await phone.page.waitForSelector("#sidebar.open");
+  assert.deepEqual(await navFolders(phone.page), ["여행", "가계", "코딩"]);
+  await phone.context.close();
+
+  // 삭제 1: 안의 항목을 다른 폴더로 옮긴다. 아래 폴더도 함께 사라진다.
+  await folderAct(mac.page, "코딩", "delete");
+  await mac.page.waitForSelector("#folderDeleteDialog[open]");
+  assert.equal(await mac.page.textContent("#folderDeleteMessage"), "'코딩' 폴더를 삭제합니다.\n아래 폴더 1개도 함께 삭제됩니다.");
+  assert.match(await mac.page.textContent("#folderDeleteLegend"), /항목 1개/);
+  assert.equal(await mac.page.evaluate(() => document.activeElement.id), "folderDeleteCancel", "엔터를 잘못 눌러도 지워지지 않는다");
+  assert.deepEqual(await mac.page.$$eval("#folderDeleteTarget option", (n) => n.map((x) => x.value)), ["", "여행", "가계"]);
+  await mac.page.selectOption("#folderDeleteTarget", { value: "가계" });
+  await mac.page.click("#folderDeleteOk");
+  await closed(mac.page, "folderDeleteDialog");
+  assert.match(await mac.page.textContent("#foldersNotice"), /'코딩' 폴더를 삭제했습니다\. 항목 1개는 '가계'\(으\)로 옮겼습니다/);
+  await waitManaged(mac.page, ["여행", "가계"]);
+  await waitRows(user, (r) => r[0].folder === "가계" && !r[0].deleted, "항목이 옮겨짐");
+
+  // 삭제 2: 안의 항목을 휴지통으로 보낸다
+  await folderAct(mac.page, "가계", "delete");
+  await mac.page.waitForSelector("#folderDeleteDialog[open]");
+  await mac.page.check('input[name="folderDeleteMode"][value="trash"]');
+  assert.equal(await mac.page.isDisabled("#folderDeleteTarget"), true);
+  await mac.page.click("#folderDeleteOk");
+  await closed(mac.page, "folderDeleteDialog");
+  assert.match(await mac.page.textContent("#foldersNotice"), /항목 1개는 휴지통으로 보냈습니다/);
+  await waitManaged(mac.page, ["여행"]);
+  await waitRows(user, (r) => r[0].deleted === true, "항목이 휴지통으로");
+
+  // 삭제 3: 빈 폴더는 물을 것이 없다
+  await folderAct(mac.page, "여행", "delete");
+  await mac.page.waitForSelector("#folderDeleteDialog[open]");
+  assert.equal(await mac.page.isHidden("#folderDeleteChoices"), true);
+  await mac.page.click("#folderDeleteOk");
+  await closed(mac.page, "folderDeleteDialog");
+  await waitManaged(mac.page, []);
+  assert.equal(await mac.page.isVisible("#foldersEmpty"), true);
+  await closeFolders(mac.page);
+  await waitFolders(user, (list) => list.length === 6 && list.every((row) => row.deleted), "지운 폴더가 모두 지운 것으로 서버에");
+
+  // 휴지통에서 항목을 되살리면 그 항목이 있던 폴더도 다시 생긴다
+  await mac.page.click('#navTrash [data-view="trash"]');
+  await waitTitles(mac.page, ["폴더에 넣은 글"]);
+  await mac.page.click('#list [data-act="restore"]');
+  await waitTitles(mac.page, []);
+  await mac.page.waitForFunction(() => [...document.querySelectorAll("#navFolders .nav-label")].map((n) => n.textContent).join() === "가계");
+  await waitFolders(user, (list) => livePaths(list).join() === "가계", "되살아난 폴더가 서버에");
+  await mac.context.close();
+});
+
+test("옛 준비 SQL 만 실행된 서버: 즐겨찾기는 평소대로 맞춰지고, 폴더 목록은 SQL 을 다시 실행하면 올라간다", async () => {
+  const user = freshUser();
+  const old = await createTestDatabase({ withSchema: "v1" });
+  await old.addUser(user.id, user.email);
+  const own = await startServer({ pool: old.pool, users: [user] });
+  const { context, page } = await device();
+  const itemsOnServer = async () => (await old.pool.query("select title, folder from public.storage_items where user_id = $1", [user.id])).rows;
+  try {
+    await login(page, user, own.url);
+    await phase(page, "idle");
+    await page.waitForSelector("#banner:not([hidden])");
+    assert.match(await page.textContent("#banner"), /폴더 목록을 다른 기기와 맞추려면 준비가 한 번 더 필요합니다/);
+
+    // 즐겨찾기는 평소대로 서버에 올라간다
+    await add(page, { url: "https://example.com/old-server", title: "옛 서버에 저장", folder: "개발" });
+    const until = Date.now() + 15000;
+    while ((await itemsOnServer()).length === 0 && Date.now() < until) await page.waitForTimeout(150);
+    assert.deepEqual(await itemsOnServer(), [{ title: "옛 서버에 저장", folder: "개발" }]);
+    await phase(page, "idle");
+    assert.equal(await page.textContent("#syncText"), "동기화됨", "기다리는 폴더 목록은 '올릴 것'으로 세지 않는다");
+
+    // 폴더 관리는 이 기기에서 그대로 된다. 다만 이 기기에만 저장된다고 알려 준다.
+    await openFolders(page);
+    assert.equal(await page.isVisible("#foldersSetup"), true);
+    await makeFolder(page, "빈 폴더");
+    await waitManaged(page, ["개발", "빈 폴더"]);
+    await closeFolders(page);
+    await phase(page, "idle");
+    assert.equal(await page.textContent("#syncText"), "동기화됨");
+
+    await page.click("#settingsButton");
+    assert.match(await page.textContent("#settingsSyncDetail"), /폴더 목록은 이 기기에만 저장 중/);
+    await page.click("#diagnoseButton");
+    await page.waitForFunction(() => document.querySelector("#diagnosisText").textContent.includes("브라우저"));
+    const report = await page.textContent("#diagnosisText");
+    assert.match(report, /서버의 표: 정상/);
+    assert.match(report, /서버의 폴더 표: 표가 아직 없음 \(준비 SQL 을 한 번 더 실행해야 함\)/);
+    assert.match(report, /이 기기의 폴더: 2개/);
+    assert.match(report, /폴더 목록에서 올릴 것: 2건/);
+    await page.click("#settingsDialog [data-close]");
+    await closed(page, "settingsDialog");
+
+    // 새로 고쳐도 폴더는 이 기기에 남아 있다
+    await page.reload();
+    await page.waitForSelector("#appView:not([hidden])");
+    await page.waitForFunction(() => document.querySelectorAll("#navFolders .nav-label").length === 2);
+    assert.deepEqual(await navFolders(page), ["개발", "빈 폴더"]);
+
+    // 준비 SQL 을 한 번 더 실행하면 기다리던 폴더 목록이 올라가고 안내가 사라진다
+    await page.waitForSelector("#banner:not([hidden])");
+    await old.applySchema();
+    await page.click("#banner button");
+    await page.waitForSelector("#banner", { state: "hidden" });
+    const list = await waitFolders(user, (rows) => livePaths(rows).join() === "개발,빈 폴더", "폴더 목록이 서버에", old.pool);
+    assert.equal(list.length, 2);
+    assert.deepEqual(await itemsOnServer(), [{ title: "옛 서버에 저장", folder: "개발" }], "SQL 을 다시 실행해도 즐겨찾기는 그대로다");
+    await openFolders(page);
+    assert.equal(await page.isHidden("#foldersSetup"), true);
+    await closeFolders(page);
+  } finally {
+    await context.close();
+    await own.close();
+    await old.drop();
+  }
+});
+
+test("SQL 을 다시 실행하기 전에 한 기기에서 정해 둔 폴더 순서는, 다른 기기가 먼저 맞춰도 남는다", async () => {
+  const user = freshUser();
+  const old = await createTestDatabase({ withSchema: "v1" });
+  await old.addUser(user.id, user.email);
+  // 옛 판에서 쓰던 폴더들: 항목에만 폴더가 적혀 있다
+  await asUser(old.pool, user.id, (c) =>
+    c.query(
+      `insert into public.storage_items (id, url, title, folder, created_at, edited_at) values
+         ($1, 'https://example.com/ga', '가의 글', '가', now() - interval '3 minutes', now() - interval '3 minutes'),
+         ($2, 'https://example.com/na', '나의 글', '나', now() - interval '2 minutes', now() - interval '2 minutes'),
+         ($3, 'https://example.com/da', '다의 글', '다', now() - interval '1 minute', now() - interval '1 minute')`,
+      [randomUUID(), randomUUID(), randomUUID()],
+    ),
+  );
+  const own = await startServer({ pool: old.pool, users: [user] });
+  const pad = await device();
+  const mac = await device();
+  const navIs = (page, want) =>
+    page.waitForFunction((names) => [...document.querySelectorAll("#navFolders .nav-label")].map((n) => n.textContent).join() === names, want.join());
+  try {
+    for (const one of [pad, mac]) {
+      await login(one.page, user, own.url);
+      await waitTitles(one.page, ["다의 글", "나의 글", "가의 글"]);
+      await phase(one.page, "idle");
+      await navIs(one.page, ["가", "나", "다"]);
+    }
+
+    // 한 기기에서 순서를 다·가·나로 정한다. 서버에 폴더 표가 없으니 이 기기에만 적힌다
+    await openFolders(pad.page);
+    await folderAct(pad.page, "다", "up");
+    await waitManaged(pad.page, ["가", "다", "나"]);
+    await folderAct(pad.page, "다", "up");
+    await waitManaged(pad.page, ["다", "가", "나"]);
+    await closeFolders(pad.page);
+    await navIs(pad.page, ["다", "가", "나"]);
+    await pad.context.setOffline(true);
+
+    // 준비 SQL 을 다시 실행한 뒤, 아무것도 정하지 않은 기기가 먼저 맞춘다 (옛 폴더들을 저절로 폴더 목록에 올린다)
+    await old.applySchema();
+    await mac.page.waitForSelector("#banner:not([hidden])");
+    await mac.page.click("#banner button");
+    const adopted = await waitFolders(user, (list) => livePaths(list).join() === "가,나,다", "먼저 맞춘 기기가 올린 폴더 목록", old.pool);
+    assert.deepEqual(adopted.map((row) => row.sort_order), [null, null, null]);
+    await phase(mac.page, "idle");
+
+    // 순서를 정해 둔 기기가 뒤늦게 맞춘다
+    await pad.context.setOffline(false);
+    await syncNow(pad.page);
+    const ordered = await waitFolders(user, (list) => list.every((row) => row.sort_order !== null), "정해 둔 순서가 서버에", old.pool);
+    assert.deepEqual(
+      ordered.sort((a, b) => a.sort_order - b.sort_order).map((row) => row.path),
+      ["다", "가", "나"],
+    );
+    await phase(pad.page, "idle");
+    await navIs(pad.page, ["다", "가", "나"]);
+    await syncNow(mac.page);
+    await navIs(mac.page, ["다", "가", "나"]);
+  } finally {
+    await pad.context.close();
+    await mac.context.close();
+    await own.close();
+    await old.drop();
+  }
+});
+
+test("옛 판에서 쓰던 폴더는 폴더 목록으로 올라와, 비어도 직접 지우기 전까지 남는다. 순서는 가나다순으로 되돌릴 수 있다", async () => {
+  const user = freshUser();
+  // 옛 판이 남긴 모습: 항목에만 폴더가 적혀 있고, 폴더 목록은 비어 있다
+  await asUser(db.pool, user.id, (c) =>
+    c.query(
+      `insert into public.storage_items (id, url, title, folder, created_at, edited_at) values
+         ($1, 'https://example.com/old-1', '옛 글 1', '자료/논문', now() - interval '2 minutes', now() - interval '2 minutes'),
+         ($2, 'https://example.com/old-2', '옛 글 2', '요리', now() - interval '1 minute', now() - interval '1 minute')`,
+      [randomUUID(), randomUUID()],
+    ),
+  );
+  const { context, page } = await device();
+  await login(page, user);
+  await waitTitles(page, ["옛 글 2", "옛 글 1"]);
+  await waitFolders(user, (list) => livePaths(list).join() === "요리,자료,자료/논문", "옛 폴더가 폴더 목록으로");
+  await phase(page, "idle");
+
+  // 같은 기기의 다른 창
+  const second = await newPage(context);
+  await second.goto(server.url + "/");
+  await second.waitForSelector("#appView:not([hidden])");
+  await second.waitForFunction(() => document.querySelectorAll("#navFolders .nav-label").length === 2);
+
+  // 폴더의 항목을 모두 꺼내도 폴더는 남는다
+  await page.click('#navFolders [data-folder="요리"]');
+  await waitTitles(page, ["옛 글 2"]);
+  await page.click("#selectButton");
+  await page.click("#bulkAll");
+  await page.click("#bulkMove");
+  await page.waitForSelector("#askDialog[open]");
+  assert.equal(await page.inputValue("#askSelect"), "요리", "보고 있는 폴더가 미리 골라져 있다");
+  await page.selectOption("#askSelect", { value: "" });
+  await page.click("#askOk");
+  await closed(page, "askDialog");
+  await waitRows(user, (r) => r.find((x) => x.title === "옛 글 2").folder === "", "폴더에서 꺼냄");
+  assert.equal(await page.textContent("#listTitle"), "요리", "비어도 그 폴더는 남아 있다");
+  assert.match(await page.textContent("#emptyState"), /여기에는 항목이 없습니다/);
+  assert.deepEqual(await navFolders(page), ["요리", "자료"]);
+
+  // 순서를 바꾸면 같은 기기의 다른 창에도 바로 나타난다.
+  // 서버를 거쳐서가 아니라 창끼리 바로 알리는지 보려고, 연결을 끊고 바꾼다.
+  await phase(page, "idle");
+  await context.setOffline(true);
+  await openFolders(page);
+  assert.equal(await page.isHidden("#foldersResetOrder"), true, "순서를 정한 적이 없으면 되돌릴 것도 없다");
+  await folderAct(page, "자료", "up");
+  await waitManaged(page, ["자료", "자료/논문", "요리"]);
+  await second.waitForFunction(() => [...document.querySelectorAll("#navFolders .nav-label")].map((n) => n.textContent).join() === "자료,요리");
+  assert.equal((await folderRows(user)).find((row) => row.path === "자료").sort_order, null, "아직 서버에는 올라가지 않았다");
+  await context.setOffline(false);
+  await closeFolders(page);
+  await syncNow(page);
+  await waitFolders(user, (list) => list.find((row) => row.path === "자료").sort_order === 0, "순서가 서버에");
+  await openFolders(page);
+
+  // 가나다순으로 되돌린다
+  await page.click("#foldersResetOrder");
+  await page.waitForSelector("#askDialog[open]");
+  await page.click("#askOk");
+  await closed(page, "askDialog");
+  await waitManaged(page, ["요리", "자료", "자료/논문"]);
+  assert.equal(await page.isHidden("#foldersResetOrder"), true);
+  await waitFolders(user, (list) => list.every((row) => row.sort_order === null), "순서를 지운 것이 서버에");
+  await second.waitForFunction(() => [...document.querySelectorAll("#navFolders .nav-label")].map((n) => n.textContent).join() === "요리,자료");
+  await closeFolders(page);
+  await context.close();
+});
+
+test("폴더 관리 창: 이름이 길거나 폴더가 깊고 많아도 옆으로 밀리지 않고, 단추가 제자리에 있어 이어서 누를 수 있다", async () => {
+  const user = freshUser();
+  const longName = "띄어쓰기없이아주길게지은폴더이름".repeat(4).slice(0, 60);
+  const deep = ["가", "나", "다", "라", "마", "바", "사", "아", "자", "차", "카", "타"].join("/");
+  assert.equal(Array.from(longName).length, 60);
+  // 옛 판이 남긴 모습으로 넣는다 (항목에 적힌 폴더는 폴더 목록으로 올라온다): 묶음 01 ~ 40, 긴 이름 하나, 12단계 하나
+  await asUser(db.pool, user.id, (c) =>
+    c.query(
+      `insert into public.storage_items (id, url, title, folder, created_at, edited_at)
+       select gen_random_uuid(), 'https://example.com/many/' || n, '글 ' || n, '묶음 ' || lpad(n::text, 2, '0'), now() - (n || ' minutes')::interval, now()
+       from generate_series(1, 40) n`,
+    ),
+  );
+  await asUser(db.pool, user.id, (c) =>
+    c.query(
+      `insert into public.storage_items (id, url, title, folder, created_at, edited_at) values
+         (gen_random_uuid(), 'https://example.com/long', '긴 이름의 폴더에 든 글', $1, now(), now()),
+         (gen_random_uuid(), 'https://example.com/deep', '깊은 폴더에 든 글', $2, now(), now())`,
+      [longName, deep],
+    ),
+  );
+  const rowIndex = (page, path) => page.evaluate((want) => [...document.querySelectorAll("#foldersTree .fm-item")].findIndex((n) => n.dataset.path === want), path);
+  const waitIndex = (page, path, want) =>
+    page.waitForFunction((arg) => [...document.querySelectorAll("#foldersTree .fm-item")].findIndex((n) => n.dataset.path === arg.path) === arg.want, { path, want });
+  /** 고른 폴더의 줄이 목록의 보이는 범위 안에 있는가, 그리고 (x, y) 자리에 지금 어떤 단추가 있는가 */
+  const probe = (page, x, y) =>
+    page.evaluate(
+      (at) => {
+        const body = document.querySelector("#foldersDialog .dialog-body").getBoundingClientRect();
+        const row = document.querySelector("#foldersTree .fm-item.selected").getBoundingClientRect();
+        return {
+          rowVisible: row.top >= body.top - 1 && row.bottom <= body.bottom + 1,
+          under: document.elementFromPoint(at.x, at.y)?.closest("button")?.dataset.act ?? null,
+        };
+      },
+      { x, y },
+    );
+  const center = async (page, selector) => {
+    const box = await page.locator(selector).boundingBox();
+    return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  };
+
+  // ---- 좁은 휴대폰 (360px)
+  const phone = await device({ viewport: { width: 360, height: 740 }, isMobile: true, hasTouch: true });
+  await login(phone.page, user);
+  await phone.page.waitForFunction(() => document.querySelector("#listCount").textContent === "42개", null, { timeout: 30000 });
+  await waitFolders(user, (list) => list.length === 53, "폴더 53개가 폴더 목록으로");
+  await phase(phone.page, "idle");
+  await openFolders(phone.page);
+  assert.equal((await managed(phone.page)).length, 53);
+  const widths = () => {
+    const over = (el) => el.scrollWidth - el.clientWidth;
+    const dialog = document.querySelector("#foldersDialog");
+    const inside = (selector) => [...document.querySelectorAll(selector)].every((n) => n.getBoundingClientRect().right <= window.innerWidth + 0.5);
+    return {
+      page: over(document.documentElement),
+      dialog: over(dialog),
+      body: over(dialog.querySelector(".dialog-body")),
+      tree: over(document.querySelector("#foldersTree")),
+      rows: inside("#foldersTree .fm-row"),
+      counts: inside("#foldersTree .fm-count"),
+    };
+  };
+  assert.deepEqual(await phone.page.evaluate(widths), { page: 0, dialog: 0, body: 0, tree: 0, rows: true, counts: true }, "긴 이름이 창을 옆으로 밀지 않는다");
+  const deepName = await phone.page.evaluate((path) => {
+    const item = [...document.querySelectorAll("#foldersTree .fm-item")].find((n) => n.dataset.path === path);
+    return item.querySelector(".fm-name").getBoundingClientRect().width;
+  }, deep);
+  assert.ok(deepName >= 60, `12단계 아래 폴더도 이름이 보인다 (보이는 폭 ${Math.round(deepName)}px)`);
+
+  // 긴 이름의 폴더를 고르면 아래쪽 단추 여섯 개가 모두 화면 안에 있다
+  await phone.page.locator("#foldersTree .fm-item", { hasText: "띄어쓰기없이" }).locator(".fm-row").click();
+  await phone.page.waitForSelector("#foldersActions:not([hidden])");
+  const toolbar = await phone.page.evaluate(() => {
+    const within = (n) => {
+      const box = n.getBoundingClientRect();
+      return box.left >= 0 && box.right <= window.innerWidth + 0.5 && box.top >= 0 && box.bottom <= window.innerHeight + 0.5;
+    };
+    return { buttons: [...document.querySelectorAll("#foldersActions .btn")].map(within), label: within(document.querySelector("#foldersPicked")) };
+  });
+  assert.deepEqual(toolbar, { buttons: [true, true, true, true, true, true], label: true });
+  assert.deepEqual(await phone.page.evaluate(widths), { page: 0, dialog: 0, body: 0, tree: 0, rows: true, counts: true });
+  await phone.page.screenshot({ path: OUT + "phone-folders-long.png" });
+
+  // 물음 창의 안내 글과 고르는 칸에 긴 이름이 들어가도 창 밖으로 나가지 않는다
+  const fits = (selector) =>
+    phone.page.evaluate((sel) => {
+      const node = document.querySelector(sel);
+      const box = node.getBoundingClientRect();
+      const dialog = node.closest("dialog");
+      return box.width > 0 && box.left >= 0 && box.right <= window.innerWidth + 0.5 && dialog.scrollWidth <= dialog.clientWidth;
+    }, selector);
+  await phone.page.click('#foldersActions [data-act="move"]');
+  await phone.page.waitForSelector("#askDialog[open]");
+  assert.equal(await fits("#askSelect"), true);
+  assert.equal(await fits("#askMessage"), true);
+  await phone.page.click("#askCancel");
+  await closed(phone.page, "askDialog");
+  await phone.page.click('#foldersActions [data-act="delete"]');
+  await phone.page.waitForSelector("#folderDeleteDialog[open]");
+  assert.equal(await fits("#folderDeleteTarget"), true);
+  assert.equal(await fits("#folderDeleteMessage"), true);
+  await phone.page.click("#folderDeleteCancel");
+  await closed(phone.page, "folderDeleteDialog");
+  assert.equal(await pickedFolder(phone.page), longName, "취소하면 고른 폴더가 그대로다");
+
+  // '위로'를 같은 자리에서 세 번 누른다: 누를 때마다 한 칸씩 올라가고, 그 자리에는 계속 '위로'가 있다
+  const target = "묶음 20";
+  await phone.page.locator(`#foldersTree .fm-item[data-path="${target}"] .fm-row`).click();
+  await phone.page.waitForFunction((want) => document.querySelector("#foldersTree .fm-item.selected")?.dataset.path === want, target);
+  const start = await rowIndex(phone.page, target);
+  const up = await center(phone.page, '#foldersActions [data-act="up"]');
+  for (let step = 1; step <= 3; step += 1) {
+    await phone.page.touchscreen.tap(up.x, up.y);
+    await waitIndex(phone.page, target, start - step);
+    assert.deepEqual(await probe(phone.page, up.x, up.y), { rowVisible: true, under: "up" }, `위로 ${step}번째`);
+  }
+  const down = await center(phone.page, '#foldersActions [data-act="down"]');
+  for (let step = 1; step <= 2; step += 1) {
+    await phone.page.touchscreen.tap(down.x, down.y);
+    await waitIndex(phone.page, target, start - 3 + step);
+    assert.deepEqual(await probe(phone.page, down.x, down.y), { rowVisible: true, under: "down" }, `아래로 ${step}번째`);
+  }
+  assert.equal(await pickedFolder(phone.page), target, "다른 폴더가 대신 골라지지 않았다");
+  assert.equal(await phone.page.isHidden("#askDialog"), true, "엉뚱한 창이 열리지 않았다");
+
+  // 목록 맨 아래의 폴더 이름을 바꿔도 알림이 화면 안에 보인다
+  await phone.page.locator('#foldersTree .fm-item[data-path="묶음 40"] .fm-row').click();
+  await phone.page.click('#foldersActions [data-act="rename"]');
+  await phone.page.waitForSelector("#askDialog[open]");
+  await phone.page.fill("#askInput", "개발/웹");
+  await phone.page.click("#askOk");
+  assert.match(await phone.page.textContent("#askError"), /빗금\(\/\)을 쓸 수 없습니다\. 다른 폴더 안으로 넣으려면 '옮기기'를 눌러 주세요/);
+  await phone.page.fill("#askInput", "묶음 40 끝");
+  await phone.page.click("#askOk");
+  await closed(phone.page, "askDialog");
+  await phone.page.waitForFunction(() => document.querySelector("#foldersNotice").textContent.includes("'묶음 40' 폴더의 이름을 '묶음 40 끝'(으)로 바꿨습니다"));
+  const notice = await phone.page.evaluate(() => {
+    const box = document.querySelector("#foldersNotice").getBoundingClientRect();
+    const dialog = document.querySelector("#foldersDialog").getBoundingClientRect();
+    return box.height > 0 && box.top >= dialog.top && box.bottom <= window.innerHeight && box.top >= 0;
+  });
+  assert.equal(notice, true, "알림이 목록 밖(창 위쪽)에 있어 목록을 내려 두었어도 보인다");
+  assert.deepEqual(await probe(phone.page, 0, 0), { rowVisible: true, under: null }, "이름을 바꾼 폴더의 줄이 보인다");
+  await closeFolders(phone.page);
+
+  // 왼쪽 메뉴도 긴 이름에 밀리지 않는다
+  await phone.page.click("#navToggle");
+  await phone.page.waitForSelector("#sidebar.open");
+  await phone.page.waitForTimeout(300);
+  const nav = await phone.page.evaluate(() => {
+    const sidebar = document.querySelector("#sidebar");
+    const edge = sidebar.getBoundingClientRect().right;
+    return {
+      over: sidebar.scrollWidth - sidebar.clientWidth,
+      inside: [...sidebar.querySelectorAll(".nav-item, .nav-count")].every((n) => n.getBoundingClientRect().right <= edge + 0.5),
+    };
+  });
+  assert.deepEqual(nav, { over: 0, inside: true });
+  await phone.page.click('#navFolders [data-folder="묶음 01"]');
+  await waitTitles(phone.page, ["글 1"]);
+
+  // 저장 창의 폴더 고르는 칸도 창 안에 있다
+  await phone.page.click("#fab");
+  await phone.page.waitForSelector("#editorDialog[open]");
+  assert.equal(await phone.page.inputValue("#editorFolder"), "묶음 01");
+  await phone.page.selectOption("#editorFolder", { value: longName });
+  assert.equal(await fits("#editorFolder"), true);
+  assert.equal(await fits("#editorNewFolder"), true);
+  await phone.page.click("#editorDialog [data-close]");
+  await closed(phone.page, "editorDialog");
+  await phone.context.close();
+
+  // ---- 넓은 화면: 자판으로도 이어서 할 수 있고, 다른 기기의 변경을 받아도 하던 자리를 잃지 않는다
+  const desk = await device();
+  await login(desk.page, user);
+  await desk.page.waitForFunction(() => document.querySelector("#listCount").textContent === "42개", null, { timeout: 30000 });
+  await phase(desk.page, "idle");
+  await openFolders(desk.page);
+  assert.deepEqual(await desk.page.evaluate(widths), { page: 0, dialog: 0, body: 0, tree: 0, rows: true, counts: true });
+
+  // 창 높이가 정해져 있어, 알림이 뜨고 사라져도 아래쪽 단추는 움직이지 않는다
+  await desk.page.locator('#foldersTree .fm-item[data-path="묶음 05"] .fm-row').click();
+  await desk.page.waitForSelector("#foldersActions:not([hidden])");
+  const before = await center(desk.page, '#foldersActions [data-act="up"]');
+  await makeFolder(desk.page, "새로 만든 폴더");
+  assert.match(await desk.page.textContent("#foldersNotice"), /'새로 만든 폴더' 폴더를 만들었습니다/);
+  assert.deepEqual(await center(desk.page, '#foldersActions [data-act="up"]'), before);
+  assert.equal(await pickedFolder(desk.page), "새로 만든 폴더");
+  assert.deepEqual(await probe(desk.page, 0, 0), { rowVisible: true, under: null }, "새로 만든 폴더의 줄이 보인다");
+
+  // 자판: '위로'에 눌림 자리를 두고 엔터를 두 번 누르면 두 칸 올라간다 (다시 그려도 자리를 잃지 않는다)
+  const made = await rowIndex(desk.page, "새로 만든 폴더");
+  await desk.page.focus('#foldersActions [data-act="up"]');
+  await desk.page.keyboard.press("Enter");
+  await waitIndex(desk.page, "새로 만든 폴더", made - 1);
+  assert.equal(await desk.page.evaluate(() => document.activeElement.dataset.act), "up");
+  await desk.page.keyboard.press("Enter");
+  await waitIndex(desk.page, "새로 만든 폴더", made - 2);
+  assert.equal(await desk.page.evaluate(() => document.activeElement.dataset.act), "up");
+
+  // 맨 위에 닿으면 '위로'가 꺼진다. 눌림 자리는 '아래로'로 옮겨 가 자판으로 계속할 수 있다.
+  await desk.page.locator("#foldersTree .fm-item", { hasText: "띄어쓰기없이" }).locator(".fm-row").click();
+  await desk.page.waitForFunction(() => document.querySelector("#foldersTree .fm-item.selected .fm-name").textContent.startsWith("띄어쓰기없이"));
+  await desk.page.focus('#foldersActions [data-act="up"]');
+  await desk.page.keyboard.press("Enter");
+  await waitIndex(desk.page, longName, 0);
+  assert.equal(await desk.page.isDisabled('#foldersActions [data-act="up"]'), true);
+  assert.equal(await desk.page.evaluate(() => document.activeElement.dataset.act), "down");
+
+  // 폴더 줄에 눌림 자리가 있을 때 다른 기기의 변경이 들어와 목록을 다시 그려도, 같은 폴더의 줄에 자리가 남는다
+  await desk.page.focus('#foldersTree .fm-item[data-path="묶음 30"] .fm-row');
+  await asUser(db.pool, user.id, (c) =>
+    c.query(
+      "insert into public.storage_items (id, url, title, folder, created_at, edited_at) values (gen_random_uuid(), 'https://example.com/from-other', '다른 기기에서 넣은 글', '묶음 01', now(), now())",
+    ),
+  );
+  await desk.page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await desk.page.waitForFunction(() => document.querySelector('#foldersTree .fm-item[data-path="묶음 01"] .fm-count').textContent === "항목 2");
+  assert.equal(await desk.page.evaluate(() => document.activeElement.closest(".fm-item")?.dataset.path ?? null), "묶음 30");
+
+  // '가나다순으로 정렬'을 하면 그 단추는 사라진다. 눌림 자리는 '새 폴더'로 간다.
+  await desk.page.click("#foldersResetOrder");
+  await desk.page.waitForSelector("#askDialog[open]");
+  await desk.page.click("#askOk");
+  await closed(desk.page, "askDialog");
+  await desk.page.waitForSelector("#foldersResetOrder", { state: "hidden" });
+  assert.equal(await desk.page.evaluate(() => document.activeElement.id), "foldersNew");
+  await desk.page.screenshot({ path: OUT + "desktop-folders-many.png" });
+
+  // 보던 폴더에서 관리 창을 열어 그 폴더를 지우고 창을 닫으면, 돌아갈 단추('폴더 관리')가 없다. 눌림 자리는 보이는 단추로 간다.
+  await closeFolders(desk.page);
+  await desk.page.click('#navFolders [data-folder="새로 만든 폴더"]');
+  await desk.page.click("#folderManageHere");
+  await desk.page.waitForSelector("#foldersDialog[open]");
+  await desk.page.click('#foldersActions [data-act="delete"]');
+  await desk.page.waitForSelector("#folderDeleteDialog[open]");
+  await desk.page.click("#folderDeleteOk");
+  await closed(desk.page, "folderDeleteDialog");
+  assert.equal(await desk.page.evaluate(() => document.activeElement.id), "foldersNew");
+  await closeFolders(desk.page);
+  assert.equal(await desk.page.textContent("#listTitle"), "전체");
+  await desk.page.waitForFunction(() => document.activeElement.id === "folderManageButton");
+  await desk.context.close();
+});
+
+test("앱을 열다가 멈추면 '여는 중…'에 머물지 않고 새로 고침 단추가 나온다", async () => {
+  // 일부러 문제를 일으키는 시험이라, 브라우저가 알린 문제를 세지 않는 창을 따로 쓴다.
+  // 보관 일꾼(서비스 워커)은 끈다: 일꾼이 받아 가는 요청은 시험에서 가로챌 수 없다.
+  const open = async () => {
+    const context = await browser.newContext({ viewport: { width: 412, height: 915 }, serviceWorkers: "block" });
+    return { context, page: await context.newPage() };
+  };
+  const home = server.url + "/";
+  const stuck = async (page) => {
+    // 문제를 알아챈 즉시 알린다 (15초를 다 기다리게 하지 않는다)
+    await page.waitForSelector("#bootRetry:not([hidden])", { timeout: 5000 });
+    assert.match(await page.textContent("#bootText"), /여는 중에 문제가 생겼습니다/);
+    assert.equal(await page.isVisible("#bootView"), true);
+    assert.equal(await page.isVisible("#loginView"), false);
+  };
+  const recovered = async (page) => {
+    await page.waitForSelector("#loginView:not([hidden])");
+    assert.equal(await page.isVisible("#bootRetry"), false);
+  };
+
+  // (1) 앱 코드가 불러오는 파일 하나를 받지 못했다
+  const one = await open();
+  await one.page.route("**/js/core/store.js", (route) => route.abort());
+  await one.page.goto(home);
+  await stuck(one.page);
+  await one.page.unroute("**/js/core/store.js");
+  await one.page.click("#bootRetry");
+  await recovered(one.page);
+
+  // (2) 새 판으로 바뀌는 중에 옛 화면 파일과 새 코드가 섞여 받아졌다 (새 코드가 찾는 것이 화면 파일에 없다)
+  const mixed = (strip) => async (route) => {
+    const response = await route.fetch();
+    let html = await response.text();
+    for (const [from, to] of strip) {
+      assert.ok(html.includes(from), `화면 파일에 ${from} 이 있어야 이 시험이 뜻이 있다`);
+      html = html.replace(from, to);
+    }
+    await route.fulfill({ response, body: html });
+  };
+  await one.page.route(home, mixed([['id="foldersActions"', 'id="oldActions"']]));
+  await one.page.goto(home);
+  await stuck(one.page);
+  await one.page.unroute(home);
+  await one.page.click("#bootRetry");
+  await recovered(one.page);
+
+  // 옛 화면 파일에는 새로 고침 단추와 지킴이도 없다. 그래도 글로 알린다
+  await one.page.route(
+    home,
+    mixed([
+      ['id="foldersActions"', 'id="oldActions"'],
+      ['<script src="js/boot-guard.js"></script>', ""],
+      ['<button id="bootRetry" class="btn" type="button" hidden>새로 고침</button>', ""],
+    ]),
+  );
+  await one.page.goto(home);
+  await one.page.waitForFunction(() => /문제가 생겼습니다/.test(document.querySelector("#bootText").textContent));
+  assert.equal(await one.page.isVisible("#bootView"), true);
+  await one.context.close();
+
+  // (3) 옛 코드와 새 화면 파일이 섞였다: 코드가 시작하다 멈추면(잡아 주는 곳 없는 오류) 지킴이가 알린다
+  const two = await open();
+  await two.page.route("**/js/main.js", (route) =>
+    route.fulfill({ contentType: "text/javascript", body: 'Promise.reject(new Error("옛 코드가 시작하다 멈춤"));' }),
+  );
+  await two.page.goto(home);
+  await stuck(two.page);
+  await two.page.unroute("**/js/main.js");
+  await two.page.click("#bootRetry");
+  await recovered(two.page);
+  await two.context.close();
+
+  // (4) 아무 알림 없이 오래 걸린다 (앱 코드가 아직 오지 않았다): 15초 뒤에 알리고, 늦게라도 열리면 안내를 거둔다
+  const three = await open();
+  await three.page.clock.install();
+  let arrive;
+  const held = new Promise((resolve) => (arrive = resolve));
+  await three.page.route("**/js/main.js", async (route) => {
+    await held;
+    await route.continue();
+  });
+  await three.page.goto(home, { waitUntil: "commit" });
+  await three.page.waitForSelector("#bootText");
+  await three.page.clock.fastForward(14000);
+  assert.equal(await three.page.isVisible("#bootRetry"), false, "아직은 기다린다");
+  assert.equal(await three.page.textContent("#bootText"), "여는 중…");
+  await three.page.clock.fastForward(2000);
+  await stuck(three.page);
+  arrive();
+  await recovered(three.page);
+  assert.equal(await three.page.textContent("#bootText"), "여는 중…");
+  await three.context.close();
+});
+
 test("화면 모양: 휴대폰, 태블릿, 어두운 화면", async () => {
   const user = freshUser();
   const desktop = await device();
@@ -1053,6 +1998,13 @@ test("화면 모양: 휴대폰, 태블릿, 어두운 화면", async () => {
   await dark.page.screenshot({ path: OUT + "desktop-dark.png" });
   await dark.page.click('#list [data-act="edit"]');
   await dark.page.screenshot({ path: OUT + "desktop-dark-editor.png" });
+  await dark.page.click("#editorDialog [data-close]");
+  await closed(dark.page, "editorDialog");
+  await openFolders(dark.page);
+  await dark.page.click("#foldersTree .fm-item .fm-row");
+  await dark.page.waitForSelector("#foldersActions:not([hidden])");
+  await dark.page.screenshot({ path: OUT + "desktop-dark-folders.png" });
+  await closeFolders(dark.page);
   await dark.context.close();
 
   const phone = await device({ viewport: { width: 412, height: 915 }, isMobile: true, hasTouch: true });

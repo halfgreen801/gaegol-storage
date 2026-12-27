@@ -228,6 +228,39 @@ test("가져오기 준비: 겹치는 주소와 웹 주소가 아닌 것을 뺀�
   assert.equal(new Set(plan.items.map((i) => i.id)).size, 3);
 });
 
+test("내보낼 때 폴더 순서를 주면 그 순서대로 적고, 빈 폴더도 적는다", () => {
+  const items = [
+    createItem({ url: "https://example.com/a", title: "가", folder: "개발/웹" }, NOW).item,
+    createItem({ url: "https://example.com/b", title: "나", folder: "여행" }, NOW).item,
+    createItem({ url: "https://example.com/c", title: "다", folder: "목록에 없는 폴더" }, NOW).item,
+    createItem({ url: "https://example.com/d", title: "라" }, NOW).item,
+  ];
+  const folderNames = (html) => [...html.matchAll(/<H3>([^<]*)<\/H3>/g)].map((m) => m[1]);
+
+  // 화면에 보이는 순서 (직접 정한 순서): 여행, 개발 (아래에 웹, 빈 폴더), 가계(빈 폴더)
+  const ordered = buildBookmarksHtml(items, ["여행", "개발", "개발/웹", "개발/빈 폴더", "가계"]);
+  assert.deepEqual(folderNames(ordered), ["여행", "개발", "웹", "빈 폴더", "가계", "목록에 없는 폴더"]);
+  // 빈 폴더는 빈 목록으로 적힌다
+  assert.match(ordered, /<DT><H3>가계<\/H3>\n\s*<DL><p>\n\s*<\/DL><p>/);
+  // 폴더 안의 폴더는 그 폴더 안에 적힌다
+  assert.match(ordered, /<DT><H3>개발<\/H3>\n\s*<DL><p>\n\s*<DT><H3>웹<\/H3>/);
+  const { entries } = parseBookmarksHtml(ordered, NOW);
+  assert.deepEqual(
+    entries.map((e) => [e.title, e.folder.join("/")]),
+    [
+      ["나", "여행"],
+      ["가", "개발/웹"],
+      ["다", "목록에 없는 폴더"],
+      ["라", ""],
+    ],
+  );
+
+  // 순서를 주지 않으면 항목이 든 폴더만 가나다순으로
+  assert.deepEqual(folderNames(buildBookmarksHtml(items)), ["개발", "웹", "목록에 없는 폴더", "여행"]);
+  // 폴더 이름의 꺾쇠와 따옴표는 글자로 바꿔 적는다
+  assert.match(buildBookmarksHtml([], ['<b>"굵게"']), /<H3>&lt;b&gt;&quot;굵게&quot;<\/H3>/);
+});
+
 test("내보낸 파일을 다시 읽으면 같은 내용이 나온다", () => {
   const items = [
     createItem({ url: "https://example.com/a?x=1&y=2", title: '따옴표 "와" <꺾쇠> & 기호', folder: "개발/웹", tags: ["a", "b"], note: "메모\n둘째 줄", createdAt: "2024-05-06T07:08:09Z" }, NOW).item,

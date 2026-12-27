@@ -13,11 +13,14 @@ const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 export const ADMIN_URL = process.env.TEST_DATABASE_URL || "postgres://gs_test:gs_test@127.0.0.1:5432/postgres";
 
 export const SCHEMA_SQL = () => readFile(ROOT + "supabase/schema.sql", "utf8");
+/** 앱 0.1 때의 SQL (폴더 목록 표가 없다) */
+export const SCHEMA_V1_SQL = () => readFile(ROOT + "tests/support/schema-v1.sql", "utf8");
 export const EMULATION_SQL = () => readFile(ROOT + "tests/support/supabase-emulation.sql", "utf8");
 
 /**
  * 새 데이터베이스를 만들어 돌려준다.
  * withSchema: false 면 표를 만들지 않는다 ("SQL 을 아직 실행하지 않은 상태" 시험용).
+ *   'v1' 이면 앱 0.1 때의 SQL 만 실행한다 ("예전 SQL 만 실행해 둔 상태" 시험용).
  * 결과: { pool, url, name, applySchema(), drop() }
  */
 export async function createTestDatabase({ withSchema = true } = {}) {
@@ -36,12 +39,14 @@ export async function createTestDatabase({ withSchema = true } = {}) {
   pool.on("error", () => {});
   await pool.query(await EMULATION_SQL());
 
-  const applySchema = async () => {
-    const result = await pool.query(await SCHEMA_SQL());
+  const run = async (sql) => {
+    const result = await pool.query(sql);
     const last = Array.isArray(result) ? result[result.length - 1] : result;
     return last.rows[0];
   };
-  if (withSchema) await applySchema();
+  const applySchema = async () => run(await SCHEMA_SQL());
+  if (withSchema === "v1") await run(await SCHEMA_V1_SQL());
+  else if (withSchema) await applySchema();
 
   return {
     pool,

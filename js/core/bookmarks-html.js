@@ -177,17 +177,25 @@ function esc(text) {
  * 항목들을 브라우저가 가져올 수 있는 즐겨찾기 파일로 만든다. 지운 항목은 빼고 넘겨야 한다.
  * 웹 주소(http, https)가 아닌 것은 넣지 않는다: 이 파일을 브라우저에 넣으면 누르는 즉시 실행되는
  * 즐겨찾기(javascript: 등)가 될 수 있기 때문이다. 앱으로는 그런 주소를 저장할 수 없지만 한 번 더 막는다.
+ *
+ * folderOrder: 폴더 경로들을 화면에 보이는 순서대로 준 것. 주면 파일의 폴더도 그 순서를 따르고,
+ *   항목이 없는 빈 폴더도 파일에 들어간다. 주지 않으면 항목이 든 폴더만 가나다순으로 적는다.
  */
-export function buildBookmarksHtml(items) {
+export function buildBookmarksHtml(items, folderOrder = []) {
   const root = { folders: new Map(), items: [] };
-  for (const item of items) {
-    if (!/^https?:\/\//i.test(String(item.url ?? ""))) continue;
+  const nodeAt = (path) => {
     let node = root;
-    for (const name of item.folder ? item.folder.split("/") : []) {
+    for (const name of path ? String(path).split("/") : []) {
       if (!node.folders.has(name)) node.folders.set(name, { folders: new Map(), items: [] });
       node = node.folders.get(name);
     }
-    node.items.push(item);
+    return node;
+  };
+  // 폴더를 받은 순서대로 먼저 만들어 둔다 (Map 은 넣은 순서를 기억한다).
+  for (const path of folderOrder) nodeAt(path);
+  for (const item of items) {
+    if (!/^https?:\/\//i.test(String(item.url ?? ""))) continue;
+    nodeAt(item.folder).items.push(item);
   }
 
   const lines = [
@@ -202,7 +210,8 @@ export function buildBookmarksHtml(items) {
   const write = (node, depth) => {
     const pad = "    ".repeat(depth);
     lines.push(`${pad}<DL><p>`);
-    const names = [...node.folders.keys()].sort((a, b) => a.localeCompare(b, "ko"));
+    const names = [...node.folders.keys()];
+    if (!folderOrder.length) names.sort((a, b) => a.localeCompare(b, "ko"));
     for (const name of names) {
       lines.push(`${pad}    <DT><H3>${esc(name)}</H3>`);
       write(node.folders.get(name), depth + 1);

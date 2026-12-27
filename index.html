@@ -17,6 +17,7 @@
     <link rel="apple-touch-icon" href="apple-touch-icon.png">
     <link rel="stylesheet" href="styles.css">
     <script src="js/theme-init.js"></script>
+    <script src="js/boot-guard.js"></script>
   </head>
   <body>
     <svg class="sprite" aria-hidden="true" focusable="false">
@@ -42,6 +43,7 @@
     <div id="bootView" class="boot" role="status">
       <img src="icon.svg" alt="" width="64" height="64">
       <p id="bootText">여는 중…</p>
+      <button id="bootRetry" class="btn" type="button" hidden>새로 고침</button>
     </div>
 
     <main id="loginView" class="login" hidden>
@@ -93,7 +95,10 @@
         <nav id="sidebar" class="sidebar" aria-label="보기 고르기">
           <div id="navViews" class="nav-group"></div>
           <section class="nav-section">
-            <h2>폴더</h2>
+            <div class="nav-head">
+              <h2>폴더</h2>
+              <button id="folderManageButton" class="nav-action" type="button" aria-haspopup="dialog">관리</button>
+            </div>
             <div id="navFolders" class="nav-group"></div>
           </section>
           <section class="nav-section">
@@ -112,7 +117,7 @@
               <span id="listCount" class="list-count"></span>
             </div>
             <div class="list-tools">
-              <button id="folderRenameButton" class="btn quiet" type="button" hidden>폴더 이름 바꾸기</button>
+              <button id="folderManageHere" class="btn quiet" type="button" aria-haspopup="dialog" hidden>폴더 관리</button>
               <label class="select">
                 <span class="visually-hidden">정렬</span>
                 <select id="sortSelect">
@@ -169,10 +174,13 @@
             <span>제목</span>
             <input id="editorItemTitle" type="text" maxlength="300" autocomplete="off" placeholder="비워 두면 주소가 보입니다">
           </label>
-          <label class="field">
-            <span>폴더</span>
-            <input id="editorFolder" type="text" maxlength="200" autocomplete="off" list="folderOptions" placeholder="예: 개발/웹">
-          </label>
+          <div class="field">
+            <label for="editorFolder">폴더</label>
+            <span class="field-row">
+              <select id="editorFolder"></select>
+              <button id="editorNewFolder" class="btn quiet" type="button">새 폴더</button>
+            </span>
+          </div>
           <label class="field">
             <span>태그</span>
             <input id="editorTags" type="text" autocomplete="off" autocapitalize="none" placeholder="쉼표로 구분">
@@ -288,6 +296,74 @@
       </form>
     </dialog>
 
+    <dialog id="foldersDialog" class="dialog wide" aria-labelledby="foldersTitle">
+      <header class="dialog-head">
+        <h2 id="foldersTitle">폴더 관리</h2>
+        <button class="icon-btn" type="button" data-close aria-label="닫기"><svg class="icon"><use href="#i-close"/></svg></button>
+      </header>
+      <!-- 방금 한 일의 알림. 목록을 아래로 내려 두었어도 보이도록 목록 밖에 둔다. -->
+      <div class="fm-notice-slot" role="status">
+        <p id="foldersNotice" class="notice" hidden></p>
+      </div>
+      <div class="dialog-body">
+        <p id="foldersSetup" class="notice warn" hidden>폴더 목록과 순서는 아직 이 기기에만 저장됩니다. 다른 기기와 맞추려면 Supabase 에서 준비 SQL 을 한 번 더 실행해 주세요. 즐겨찾기는 평소대로 맞춰집니다.</p>
+        <div class="fm-bar">
+          <button id="foldersNew" class="btn primary" type="button">
+            <svg class="icon"><use href="#i-plus"/></svg>
+            <span>새 폴더</span>
+          </button>
+          <button id="foldersResetOrder" class="btn quiet" type="button" hidden>가나다순으로 정렬</button>
+        </div>
+        <p id="foldersHint" class="settings-detail">폴더를 누르면 아래쪽에 이름 바꾸기, 옮기기, 순서 바꾸기, 삭제 단추가 나타납니다.</p>
+        <ul id="foldersTree" class="fm-tree"></ul>
+        <p id="foldersEmpty" class="fm-empty" hidden>아직 폴더가 없습니다. '새 폴더'로 만들어 보세요.</p>
+      </div>
+      <!-- 고른 폴더로 할 일. 폴더 줄이 움직여도 단추는 제자리에 있도록 목록 밖(창 아래쪽)에 둔다. -->
+      <footer id="foldersActions" class="fm-toolbar" role="group" aria-labelledby="foldersPicked" hidden>
+        <p id="foldersPicked" class="fm-picked"></p>
+        <div class="fm-actions">
+          <button class="btn" type="button" data-act="rename">이름 바꾸기</button>
+          <button class="btn" type="button" data-act="move">옮기기</button>
+          <button class="btn" type="button" data-act="child">하위 폴더</button>
+          <button class="btn" type="button" data-act="up">위로</button>
+          <button class="btn" type="button" data-act="down">아래로</button>
+          <button class="btn quiet danger" type="button" data-act="delete">삭제</button>
+        </div>
+      </footer>
+    </dialog>
+
+    <dialog id="folderDeleteDialog" class="dialog narrow" aria-labelledby="folderDeleteTitle">
+      <form id="folderDeleteForm" method="dialog" novalidate>
+        <header class="dialog-head">
+          <h2 id="folderDeleteTitle">폴더 삭제</h2>
+        </header>
+        <div class="dialog-body">
+          <p id="folderDeleteMessage" class="ask-message"></p>
+          <fieldset id="folderDeleteChoices" class="choices">
+            <legend id="folderDeleteLegend"></legend>
+            <label class="choice">
+              <input type="radio" name="folderDeleteMode" value="move" checked>
+              <span>다른 폴더로 옮기기</span>
+            </label>
+            <label class="field choice-detail">
+              <span class="visually-hidden">옮길 폴더</span>
+              <select id="folderDeleteTarget"></select>
+            </label>
+            <label class="choice">
+              <input type="radio" name="folderDeleteMode" value="trash">
+              <span>휴지통으로 보내기 <small>30일 동안 되살릴 수 있습니다</small></span>
+            </label>
+          </fieldset>
+          <p id="folderDeleteError" class="form-error" role="alert" hidden></p>
+        </div>
+        <footer class="dialog-foot">
+          <span class="spacer"></span>
+          <button id="folderDeleteCancel" class="btn" type="button">취소</button>
+          <button id="folderDeleteOk" class="btn primary danger" type="submit">삭제</button>
+        </footer>
+      </form>
+    </dialog>
+
     <dialog id="askDialog" class="dialog narrow" aria-labelledby="askTitle">
       <form id="askForm" method="dialog" novalidate>
         <header class="dialog-head">
@@ -297,8 +373,13 @@
           <p id="askMessage" class="ask-message"></p>
           <label class="field" id="askField" hidden>
             <span id="askLabel"></span>
-            <input id="askInput" type="text" maxlength="200" autocomplete="off" list="folderOptions">
+            <input id="askInput" type="text" maxlength="200" autocomplete="off">
           </label>
+          <label class="field" id="askSelectField" hidden>
+            <span id="askSelectLabel"></span>
+            <select id="askSelect"></select>
+          </label>
+          <p id="askError" class="form-error" role="alert" hidden></p>
         </div>
         <footer class="dialog-foot">
           <span class="spacer"></span>
