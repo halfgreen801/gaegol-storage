@@ -22,16 +22,17 @@ import {
   planRestore,
 } from "./core/folders.js";
 import { planImport } from "./core/importer.js";
+import { guessDevice, readIncoming, saveButtonCode, shortcutPrefix } from "./core/incoming.js";
 import { createDeviceKv } from "./core/device-kv.js";
 import { cleanFolder, cleanNote, cleanTags, cleanTitle, createItem, LIMITS, TRASH_DAYS } from "./core/model.js";
 import { createFolderRemote, createRemote } from "./core/remote-supabase.js";
 import { openStore } from "./core/store.js";
 import { RemoteError } from "./core/sync.js";
-import { displayHost, displayUrl, extractUrlFromText, parseUserUrl, urlKey } from "./core/urls.js";
+import { displayHost, displayUrl, parseUserUrl, urlKey } from "./core/urls.js";
 import { createSyncController } from "./sync-controller.js";
 import { $, clear, h, hueOf, icon, relativeDay, relativeTime } from "./ui/dom.js";
 
-const VERSION = "0.2.0";
+const VERSION = "0.3.0";
 const THEME_KEY = "gaegol-storage:theme";
 const LAST_USER_KEY = "gaegol-storage:last-user";
 const INCOMING_KEY = "gaegol-storage:incoming";
@@ -45,7 +46,8 @@ const deviceKv = createDeviceKv();
 
 const els = {};
 for (const id of [
-  "bootView", "bootText", "bootRetry", "loginView", "loginForm", "loginEmail", "loginPassword", "loginError", "loginSubmit",
+  "bootView", "bootText", "bootRetry", "loginView", "loginForm", "loginNotice", "loginEmail", "loginPassword", "loginError", "loginSubmit",
+  "quickView", "quickTitle", "quickText", "quickOpen",
   "appView", "navToggle", "searchInput", "syncButton", "syncText", "addButton", "settingsButton", "sidebar",
   "navViews", "navFolders", "navTags", "navTrash", "scrim", "banner", "listTitle", "listCount",
   "folderManageButton", "folderManageHere", "sortSelect", "selectButton", "scopeHint", "list", "listSentinel", "emptyState",
@@ -55,6 +57,8 @@ for (const id of [
   "folderOptions", "settingsDialog", "settingsSyncLine", "settingsSyncDetail", "syncNowButton", "retryFailedButton",
   "diagnoseButton", "fullSyncButton", "diagnosis", "diagnosisText", "diagnosisCopy", "importButton", "importFile",
   "exportHtmlButton", "exportJsonButton", "installSection", "installButton", "settingsAccount", "logoutButton",
+  "saveGuideButton", "saveGuideDialog", "saveGuideDesktop", "saveGuideIos", "saveGuideAndroid", "saveLink", "saveLinkHint", "saveCode",
+  "shortcutAddress",
   "settingsVersion", "importDialog", "importForm", "importSummary", "importPrefix", "importPrefixField", "importConfirm",
   "foldersDialog", "foldersSetup", "foldersNotice", "foldersNew", "foldersResetOrder", "foldersHint", "foldersTree", "foldersEmpty",
   "foldersActions", "foldersPicked",
@@ -92,6 +96,15 @@ const ui = {
 let editing = null; // { id, shown } 고치는 중인 항목과 창을 열 때 보여 준 내용. 새로 추가할 때는 id 가 null
 let pendingImport = null;
 /**
+ * 밖에서 들어온 저장 요청(저장 단추, 공유 목록, 단축어)으로 연 '저장 창'. 평소에는 null.
+ * 이때는 목록을 감추고 저장 창만 보여 주며, 저장이 끝나면 창을 닫거나 보던 페이지로 돌아간다.
+ *   incoming: 들어온 값 { url, title, back }
+ *   phase: 'editing' 저장 창을 채우는 중 | 'saving' '저장'을 눌러 기기에 적고 서버에 올리는 중 | 'done' 끝났다고 알리는 중
+ *   id: 저장한 항목
+ *   kind: 알리고 있는 내용 (QUICK_TEXT 의 이름). 아직 알리는 것이 없으면 ''
+ */
+let quick = null;
+/**
  * 폴더 관리 창.
  * selected: 고른 폴더의 경로. notice: 방금 한 일의 알림 { text, kind }.
  * after: 다음에 그린 뒤 보이게 할 폴더 줄 { path, focus(눌림 자리도 줄지) }.
@@ -108,8 +121,11 @@ const NEW_FOLDER = "\u0000new";
 function show(view) {
   els.bootView.hidden = view !== "boot";
   els.loginView.hidden = view !== "login";
+  els.quickView.hidden = view !== "quick";
   els.appView.hidden = view !== "app";
 }
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const BOOT_FAILED = "앱을 여는 중에 문제가 생겼습니다. 화면을 새로 고쳐 주세요.";
 
@@ -355,41 +371,282 @@ function initTheme() {
 // ---------------------------------------------------------------- 밖에서 들어온 저장 요청
 
 /**
- * 공유 메뉴나 저장 단추가 "?url=…&title=…&text=…" 를 붙여 앱을 연다.
+ * 저장 단추, 공유 목록, 단축어가 앱 주소 뒤에 저장할 주소를 붙여 앱을 연다 (읽는 규칙은 js/core/incoming.js).
  * 주소창에서 바로 지우고, 로그인이 끝난 뒤 저장 창을 띄우기 위해 잠시 보관한다.
  */
 function captureIncoming() {
-  const params = new URLSearchParams(location.search);
-  if (!params.has("url") && !params.has("text") && !params.has("title")) return;
-  const title = (params.get("title") || "").trim();
-  const text = (params.get("text") || "").trim();
-  let url = (params.get("url") || "").trim();
-  let rest = "";
-  if (!parseUserUrl(url).ok) {
-    const found = extractUrlFromText(text || title);
-    url = found.url;
-    rest = found.rest;
-  }
-  writeJson(sessionStorage, INCOMING_KEY, { url, title: title || rest });
+  const incoming = readIncoming(location.search, location.hash);
+  if (!incoming) return;
+  stashIncoming(incoming);
   history.replaceState(null, "", location.pathname);
 }
 
+/**
+ * 로그인을 기다리는 동안 저장 요청을 보관해 두는 가장 긴 시간.
+ * 로그인하지 않고 떠났다가 한참 뒤 같은 탭에서 앱을 열었을 때, 옛 페이지의 저장 창이 느닷없이 뜨지 않게 한다.
+ */
+const INCOMING_KEEP_MS = 10 * 60 * 1000;
+
+/** 저장 요청을 이 탭에 잠시 보관한다 (로그인하는 동안, 또는 화면을 새로 고쳐도 남도록) */
+function stashIncoming(incoming) {
+  writeJson(sessionStorage, INCOMING_KEY, { url: incoming.url, title: incoming.title, back: incoming.back, at: Date.now() });
+}
+
+/** 보관해 둔 저장 요청. 없거나 너무 오래됐으면 null */
+function stashedIncoming() {
+  const kept = readJson(sessionStorage, INCOMING_KEY);
+  const age = Date.now() - Number(kept?.at);
+  return kept && age >= 0 && age < INCOMING_KEEP_MS ? kept : null;
+}
+
+/** 로그인한 뒤에 저장 창을 띄울 요청이 기다리고 있는가 */
+function incomingWaiting() {
+  return parseUserUrl(stashedIncoming()?.url).ok;
+}
+
 function consumeIncoming() {
-  const incoming = readJson(sessionStorage, INCOMING_KEY);
-  if (!incoming || !app) return;
+  if (!app) return;
+  const incoming = stashedIncoming();
   writeJson(sessionStorage, INCOMING_KEY, null);
+  if (!incoming) return;
   const parsed = parseUserUrl(incoming.url);
   if (!parsed.ok) {
     toast("공유받은 내용에서 웹 주소를 찾지 못했습니다.");
     return;
   }
-  const existing = findByUrl(parsed.url);
-  if (existing) {
-    openEditor({ item: existing, notice: "이미 저장한 주소입니다. 내용을 고칠 수 있습니다." });
-    if (!existing.title && incoming.title) els.editorItemTitle.value = incoming.title;
-  } else {
-    openEditor({ draft: { url: parsed.url, title: incoming.title || "" } });
+  // 여기부터는 '저장 창'만 보인다. 목록은 감춘다.
+  // url: 저장하려는 주소 (다듬은 것). shownId: 저장 창에 띄운 항목 (새 항목이면 null).
+  // pulled: 서버의 목록을 받아 왔는지 (firstPull). '저장'을 누르면 이것을 잠깐 기다린다.
+  const current = { incoming, url: parsed.url, phase: "editing", id: null, kind: "", shownId: null, pulled: firstPull(app) };
+  quick = current;
+  document.documentElement.dataset.mode = "save";
+  openIncoming(current);
+}
+
+/** 저장 창을 띄운다: 이미 저장한 주소면 그 항목을, 아니면 주소와 제목이 채워진 새 항목을 보여 준다 */
+function openIncoming(current) {
+  const existing = findByUrl(current.url);
+  current.shownId = existing ? existing.id : null;
+  if (!existing) {
+    openEditor({ draft: { url: current.url, title: current.incoming.title || "" } });
+    return;
   }
+  openEditor({ item: existing, notice: "이미 저장한 주소입니다. 내용을 고칠 수 있습니다." });
+  if (!existing.title && current.incoming.title) {
+    // 제목 없이 저장해 둔 항목(단축어로 저장한 것)이면 지금 보는 페이지의 제목을 채워 준다. 저장을 누르면 함께 반영된다.
+    els.editorItemTitle.value = current.incoming.title;
+    editing.start = tidyFields(readEditor());
+  }
+}
+
+/**
+ * 저장 창이 떠 있는 동안 보관소의 내용이 바뀌었다 (서버에서 받아 왔다).
+ * 이 기기의 사본은 오래됐을 수 있다 (저장 단추만 쓰는 브라우저에서는 늘 그렇다): 그 사이 다른 기기에서
+ * 같은 주소를 저장했거나, 그 항목을 고쳤거나, 지웠을 수 있다. 달라졌으면 받아 온 내용으로 바꿔 보여 준다.
+ */
+function refreshIncoming() {
+  const current = quick;
+  if (!current || current.phase !== "editing" || !editing || editing.id !== current.shownId || els.askDialog.open) return;
+  // 그 사이 무언가 적었다면 그대로 둔다 (저장을 누를 때 받아 온 내용 위에 반영한다).
+  if (editorTouched()) return;
+  const found = findByUrl(current.url);
+  if (editing.id ? found?.id === editing.id && sameAsShown(found) : !found) return;
+  // 내용을 바꿔 보여 주되, 커서를 두었던 칸은 그대로 둔다.
+  const focused = document.activeElement;
+  openIncoming(current);
+  if (focused instanceof HTMLElement && focused !== els.editorSave && els.editorForm.contains(focused)) focused.focus();
+}
+
+/** 보관소의 내용을 처음부터 다시 읽어 화면 쪽 목록을 맞춘다 (같은 기기의 다른 창이 무언가 바꿨을 때) */
+async function reloadAll(current) {
+  const [all, allFolders] = await Promise.all([current.store.all(), current.store.folders.all()]);
+  if (app !== current) return;
+  current.items = new Map(all.map((item) => [item.id, item]));
+  current.folders = new Map(allFolders.map((folder) => [folder.id, folder]));
+  current.sync.recount();
+  refresh();
+  refreshIncoming();
+}
+
+/**
+ * 앱을 연 뒤 서버의 목록을 처음으로 다 받아 오면 true 로 끝난다. 받지 못했으면(오프라인, 오류, 로그인 풀림) false.
+ * 같은 기기의 다른 창이 맞추는 중이라 차례를 얻지 못했으면, 그 창이 끝나기를 기다렸다가 다시 맞춘다.
+ * 그 창이 받아 온 것은 이 창의 목록에 조금 늦게 들어오므로, 보관소에서 다시 읽은 뒤에 끝낸다.
+ */
+async function firstPull(current) {
+  let result = await current.firstSync;
+  let waited = false;
+  while (app === current && result.outcome === "busy") {
+    waited = true;
+    await sleep(500);
+    if (app !== current) break;
+    result = await current.sync.request();
+  }
+  if (app !== current || result.outcome !== "done") return false;
+  if (waited) await reloadAll(current);
+  return app === current;
+}
+
+// ---------------------------------------------------------------- 저장 창 (밖에서 들어온 저장 요청)
+
+/**
+ * '저장'을 누른 뒤, 서버의 목록을 받아 오기를 기다리는 가장 긴 시간.
+ * 받아 와야 다른 기기에서 같은 주소를 이미 저장했는지 알고, 이미 저장한 항목을 고칠 때 다른 기기의 변경을 덮지 않는다.
+ */
+const QUICK_PULL_WAIT = Number(config.pullWaitMs) || 3000;
+/** 저장한 뒤 서버에 올라가기를 기다리는 시간. 넘기면 '이 기기에만 저장했다'고 알린다. */
+const QUICK_UPLOAD_WAIT = Number(config.saveWaitMs) || 8000;
+/** '저장했습니다'가 눈에 들어올 틈. 이만큼 보여 준 뒤 창을 닫는다. */
+const QUICK_LEAVE_DELAY = 350;
+
+const QUICK_TEXT = {
+  saving: ["저장하는 중…", ""],
+  saved: ["저장했습니다", "이 창은 닫으셔도 됩니다."],
+  kept: ["이미 저장되어 있습니다", "이 창은 닫으셔도 됩니다."],
+  cancel: ["저장하지 않았습니다", "이 창은 닫으셔도 됩니다."],
+  local: [
+    "이 기기에만 저장했습니다",
+    "서버에 올리지 못해 다른 기기에는 아직 보이지 않습니다. 인터넷에 연결된 채로 개골저장소가 열려 있으면 저절로 올라갑니다.",
+  ],
+  // 사람이 손을 써야 올라가는 경우 (다시 로그인, 데이터베이스 준비). 무엇을 할지는 보관함 화면의 안내 띠에 있다.
+  blocked: [
+    "이 기기에만 저장했습니다",
+    "서버에 올리지 못해 다른 기기에는 아직 보이지 않습니다. '보관함 열기'를 누르면 화면 위쪽에 해야 할 일이 적혀 있습니다.",
+  ],
+  refused: [
+    "이 기기에만 저장했습니다",
+    "서버가 이 항목을 받지 않았습니다. '보관함 열기'를 누르면 목록의 그 항목에 까닭이 적혀 있습니다.",
+  ],
+  trashed: [
+    "저장하지 못했습니다",
+    "다른 기기에서 지운 항목이라 휴지통에 있습니다. '보관함 열기'를 눌러 휴지통에서 되살려 주세요.",
+  ],
+  failed: ["저장하지 못했습니다", "'보관함 열기'를 눌러 다시 저장해 주세요."],
+};
+
+/** 저장 창 대신 알림을 보인다. kind 가 'saving' 이면 아직 일하는 중이고, 나머지는 끝난 것이다. */
+function showQuick(kind) {
+  if (!quick) return;
+  quick.kind = kind;
+  if (kind !== "saving") quick.phase = "done";
+  const [title, text] = QUICK_TEXT[kind];
+  for (const dialog of [els.askDialog, els.editorDialog]) if (dialog.open) dialog.close();
+  // 알림을 먼저 보이게 한 뒤에 글을 적는다 (화면을 읽어 주는 도구는 보이는 곳의 글이 바뀔 때 읽어 준다).
+  const first = els.quickView.hidden;
+  show("quick");
+  els.quickTitle.textContent = title;
+  els.quickText.textContent = text;
+  els.quickText.hidden = !text;
+  els.quickOpen.hidden = kind === "saving";
+  if (first) els.quickTitle.focus();
+}
+
+/** 저장 창이 일하는 동안 칸과 단추를 잠근다 (잠긴 동안 Esc 로 닫으면 '저장하는 중…' 알림으로 바뀐다) */
+function lockEditor(locked) {
+  els.editorForm.inert = locked;
+  els.editorSave.disabled = locked;
+  els.editorSave.textContent = locked ? "저장하는 중…" : "저장";
+}
+
+/** 저장 창에서 다시 손봐야 할 일이 생겼다: 잠근 것을 풀고 까닭을 적는다 */
+function quickStay(message, existing = null) {
+  if (quick) quick.phase = "editing";
+  lockEditor(false);
+  showUrlError(message, existing);
+}
+
+/**
+ * 방금 저장한 항목이 서버에 올라갔는지 본다. 올라갈 때까지 정해진 시간만 기다린다.
+ * 같은 기기의 다른 창이 맞추는 중이면 그 창이 끝나기를 기다렸다가 다시 본다.
+ * until: 기다릴 수 있는 마지막 시각 (Date.now() 와 같은 단위)
+ * 결과: 'uploaded' 올라갔다 | 'refused' 서버가 받지 않았다 | 'waiting' 아직 올리지 못했다
+ *   | 'trashed' 맞추고 보니 지워진 항목이다 (다른 기기에서 지운 것을 방금 받아 왔다)
+ */
+async function waitUploaded(id, until) {
+  const current = app;
+  for (;;) {
+    const left = until - Date.now();
+    if (left <= 0) return "waiting";
+    const result = await Promise.race([current.sync.request(), sleep(left).then(() => null)]);
+    if (app !== current) return "waiting";
+    let row = null;
+    try {
+      row = await current.store.get(id);
+    } catch {
+      return "waiting";
+    }
+    if (app !== current) return "waiting";
+    if (row && !row.dirty) return row.deletedAt ? "trashed" : "uploaded";
+    if (row?.syncError) return "refused";
+    if (!result || result.outcome !== "busy") return "waiting";
+    await sleep(Math.min(500, Math.max(0, until - Date.now())));
+  }
+}
+
+/** 저장 창에서 '저장'을 눌러 기기에 적은 뒤: 서버에 올리고 창을 떠난다. kind: 'saved' | 'kept' */
+async function finishQuick(id, kind) {
+  const current = quick;
+  current.id = id;
+  // 저장 단추를 누르는 사람은 곧 창을 떠난다. 그 전에 서버에 올려야 다른 기기에서 바로 보인다.
+  const until = Date.now() + QUICK_UPLOAD_WAIT;
+  let state = await waitUploaded(id, until);
+  if (quick !== current) return; // 그 사이 로그인이 풀렸다
+  if (state === "trashed") {
+    // 다른 기기에서 지운 것을 방금 받아 왔다 (받아 오기가 늦어 '저장'을 누를 때는 몰랐다).
+    // 방금 '저장'을 눌렀으니 되살린다. 되살리기는 받아 온 삭제보다 늦은 시각으로 적히므로(nextEditedAt) 서버가 받는다.
+    // 그래도 지워진 채라면(기기에 적지 못했거나, 그 사이 또 지웠다) 저장했다고 하지 않고 그렇다고 알린다.
+    const restored = await commitPatches([{ id, patch: (now) => (now.deletedAt ? { deletedAt: null } : null) }]);
+    if (quick !== current) return;
+    kind = "saved";
+    state = restored === null ? "trashed" : await waitUploaded(id, until);
+    if (quick !== current) return;
+  }
+  if (state === "uploaded") leaveQuick(kind);
+  // 저절로 다시 올라가는 경우(연결 끊김, 서버가 느림)와 사람이 손을 써야 하는 경우를 나눠 알린다.
+  else if (state === "waiting") showQuick(["auth", "setup", "error"].includes(ui.status.phase) ? "blocked" : "local");
+  else showQuick(state);
+}
+
+/**
+ * 저장 창을 떠난다: 알림을 보이고, 창을 닫거나 보던 페이지로 돌아간다.
+ * 브라우저가 창을 닫아 주지 않으면 알림이 그대로 남아 '닫아도 된다'고 알려 준다.
+ */
+function leaveQuick(kind, { now = false } = {}) {
+  const current = quick;
+  if (!current) return;
+  showQuick(kind);
+  const go = () => {
+    if (quick !== current || current.phase !== "done") return;
+    if (current.incoming.back && history.length > 1) history.back();
+    else window.close();
+  };
+  // 사람이 창을 닫은 것이면(now) 바로 떠난다. 저장이 끝난 것이면 알림이 눈에 들어올 틈을 준다.
+  if (now) go();
+  else setTimeout(go, QUICK_LEAVE_DELAY);
+}
+
+/** 올리지 못했다고 알린 뒤에 서버와 맞춰졌으면 알림을 고친다 */
+async function recheckQuick() {
+  const current = quick;
+  const pending = () => quick === current && ["local", "blocked", "refused"].includes(current.kind);
+  if (!current || !pending() || !app) return;
+  let row = null;
+  try {
+    row = await app.store.get(current.id);
+  } catch {
+    return;
+  }
+  // 올라갔으면 알림을 고친다. 그 사이 다른 기기에서 지운 것이 이겼다면(받아 와 보니 지워져 있다) 저장했다고 하지 않는다.
+  if (pending() && row && !row.dirty) showQuick(row.deletedAt ? "trashed" : "saved");
+}
+
+/** 저장 창을 그만두고 평소의 보관함 화면으로 간다 */
+function endQuick() {
+  quick = null;
+  delete document.documentElement.dataset.mode;
+  if (!app) return;
+  show("app");
+  refresh();
 }
 
 // ---------------------------------------------------------------- 로그인
@@ -409,6 +666,8 @@ function loginMessage(error) {
 
 function showLogin(message = "") {
   show("login");
+  // 저장 단추나 공유로 들어왔는데 로그인이 안 되어 있으면, 왜 로그인 화면이 떴는지 알려 준다.
+  els.loginNotice.hidden = !incomingWaiting();
   els.loginError.hidden = !message;
   els.loginError.textContent = message;
   els.loginPassword.value = "";
@@ -563,12 +822,14 @@ function enterApp(user) {
         onStatus: (status) => {
           ui.status = status;
           renderStatus();
+          recheckQuick();
         },
         onChanged: (changed) => {
           if (!app) return;
           for (const item of changed) app.items.set(item.id, item);
           channel?.postMessage({ type: "changed" });
           refresh();
+          refreshIncoming();
         },
         // 폴더 목록도 항목 다음에 함께 맞춘다. 서버에 폴더 표가 아직 없으면 이것만 건너뛴다.
         also: [
@@ -589,7 +850,8 @@ function enterApp(user) {
           },
         ],
       });
-      app = { user, store, remote, folderRemote, items, folders, channel, sync };
+      // firstSync: 앱을 열 때 시작한 첫 맞추기 (끝나면 풀리는 약속). 저장 창이 서버의 목록을 받아 왔는지 볼 때 쓴다 (firstPull).
+      app = { user, store, remote, folderRemote, items, folders, channel, sync, firstSync: null };
       if (channel) {
         channel.onmessage = async (event) => {
           if (!app || app.channel !== channel) return;
@@ -598,19 +860,14 @@ function enterApp(user) {
             onSessionGone(user.id);
             return;
           }
-          const [all, allFolders] = await Promise.all([app.store.all(), app.store.folders.all()]);
-          if (!app || app.channel !== channel) return;
-          app.items = new Map(all.map((item) => [item.id, item]));
-          app.folders = new Map(allFolders.map((folder) => [folder.id, folder]));
-          app.sync.recount();
-          refresh();
+          await reloadAll(app);
         };
       }
       resetUi();
       show("app");
       refresh();
       renderStatus();
-      sync.start();
+      app.firstSync = sync.start();
       consumeIncoming();
     })().finally(() => {
       entering = null;
@@ -623,6 +880,13 @@ async function leaveApp() {
   if (!app) return;
   const old = app;
   app = null;
+  if (quick) {
+    // 저장 창에서 아직 이 기기에 적기 전에 로그인이 풀렸다면 ('저장'을 누르고 받아 오기를 기다리던 중이어도),
+    // 다시 로그인한 뒤 이어서 열 수 있게 들어온 값을 되돌려 둔다. 이미 적은 뒤라면 다음 맞추기 때 올라간다.
+    if (quick.phase === "editing" || (quick.phase === "saving" && !quick.id)) stashIncoming(quick.incoming);
+    quick = null;
+    delete document.documentElement.dataset.mode;
+  }
   old.sync.stop();
   old.channel?.close();
   old.store.close();
@@ -631,6 +895,7 @@ async function leaveApp() {
     els.folderDeleteDialog,
     els.foldersDialog,
     els.editorDialog,
+    els.saveGuideDialog,
     els.settingsDialog,
     els.importDialog,
   ]) {
@@ -1073,7 +1338,8 @@ function renderList() {
 
 /** 아래로 내려가면 다음 묶음을 이어 붙인다. */
 function fillViewport() {
-  if (!app || ui.rendered >= ui.list.length) return;
+  // 저장 창에서는 목록이 감춰져 있어 '어디까지 보이는지'를 잴 수 없다 (재면 늘 '더 그려야 한다'가 나온다).
+  if (!app || quick || ui.rendered >= ui.list.length) return;
   const box = els.listSentinel.getBoundingClientRect();
   if (box.top > window.innerHeight + 800) return;
   const from = ui.rendered;
@@ -1721,7 +1987,8 @@ function syncEditorFolders() {
 
 function openEditor({ item = null, draft = null, notice = "" }) {
   if (!app) return;
-  editing = { id: item ? item.id : null, shown: null };
+  // shown: 보관소에 있던 내용 (저장할 때 이것과 달라진 칸만 반영한다). start: 창을 띄웠을 때 칸에 들어 있던 내용.
+  editing = { id: item ? item.id : null, shown: null, start: null };
   const scope = ui.scope;
   const source = item || {
     url: draft?.url || "",
@@ -1740,13 +2007,17 @@ function openEditor({ item = null, draft = null, notice = "" }) {
   els.editorTags.value = source.tags.join(", ");
   els.editorNote.value = source.note;
   els.editorReading.checked = Boolean(source.isReading);
-  els.editorDelete.hidden = !item;
-  els.editorCopy.hidden = !item;
-  els.editorSave.disabled = false;
+  // 저장 창(밖에서 들어온 저장 요청)에서는 저장하거나 그만두는 일만 한다.
+  els.editorDelete.hidden = !item || Boolean(quick);
+  els.editorCopy.hidden = !item || Boolean(quick);
+  lockEditor(false);
   editing.shown = tidyFields(readEditor());
+  editing.start = editing.shown;
   showUrlError("");
   if (!els.editorDialog.open) els.editorDialog.showModal();
-  if (!item && !source.url) els.editorUrl.focus();
+  // 저장 창에서는 주소와 제목이 이미 채워져 있다. 바로 '저장'을 누를 수 있게 하고, 화면 자판이 내용을 가리지 않게 한다.
+  if (quick) els.editorSave.focus();
+  else if (!item && !source.url) els.editorUrl.focus();
   else if (!item) els.editorItemTitle.focus();
 }
 
@@ -1760,20 +2031,51 @@ async function onEditorSubmit(event) {
     els.editorUrl.focus();
     return;
   }
-  const existing = findByUrl(parsed.url, editing.id);
+  // 저장 창(밖에서 들어온 저장 요청)에서는 '저장'을 누른 뒤로 끝날 때까지 칸과 단추를 잠근다.
+  // 그동안 창이 닫혀도(Esc) 하던 일은 끝까지 하고, 결과를 알림으로 보여 준다.
+  const saving = quick;
+  const open = editing;
+  /**
+   * 저장하지 못하고 다시 손봐야 할 때. 저장 창이 그 사이 닫혔으면(Esc) 까닭을 적을 곳이 없으므로 알림으로 끝낸다:
+   * 이미 저장되어 있는 주소면(left: 'kept') 그렇다고 알리고 떠나고, 저장하지 못한 것이면('failed') 창을 닫지 않고 알린다.
+   */
+  const stay = (message, existing = null, left = "failed") => {
+    if (!saving) showUrlError(message, existing);
+    else if (els.editorDialog.open && editing === open) quickStay(message, existing);
+    else if (left === "kept") leaveQuick(left);
+    else showQuick(left);
+  };
+  if (saving) {
+    saving.phase = "saving";
+    lockEditor(true);
+    // 이 기기의 사본은 오래됐을 수 있다. 앱을 열 때 시작한 받아 오기가 끝나기를 잠깐 기다린다.
+    // 새 주소면: 다른 기기에서 이미 저장했는지 알 수 있다 (겹쳐 저장하지 않는다).
+    // 이미 저장한 항목이면: 다른 기기에서 고친 내용 위에 여기서 바꾼 칸만 얹고, 지운 것이면 되살린다.
+    await Promise.race([saving.pulled, sleep(QUICK_PULL_WAIT)]);
+    if (!app || quick !== saving) return;
+  }
+
+  const existing = findByUrl(parsed.url, open.id);
   if (existing) {
-    showUrlError("이미 저장한 주소입니다.", existing);
+    stay("이미 저장한 주소입니다.", existing, "kept");
     return;
   }
 
-  if (!editing.id) {
+  if (!open.id) {
     const result = createItem({ ...fields, source: "web" });
     if (!result.ok) {
-      showUrlError(URL_MESSAGES[result.reason] || URL_MESSAGES.invalid);
+      stay(URL_MESSAGES[result.reason] || URL_MESSAGES.invalid);
       return;
     }
     els.editorSave.disabled = true;
     const saved = await commit([result.item]);
+    if (saving) {
+      if (!app || quick !== saving) return;
+      if (saved) finishQuick(result.item.id, "saved");
+      // 저장 창에서는 아래쪽 알림이 창에 가려 보이지 않는다. 창 안에 적는다.
+      else stay(SAVE_FAILED);
+      return;
+    }
     els.editorSave.disabled = false;
     if (!saved) return;
     els.editorDialog.close();
@@ -1782,15 +2084,16 @@ async function onEditorSubmit(event) {
   }
 
   // 이 창에서 실제로 바꾼 칸만 반영한다. 창을 열어 둔 사이 다른 기기에서 바꾼 나머지 칸은 그대로 둔다.
+  const id = open.id;
   const tidy = tidyFields(fields);
   const patch = {};
   for (const key of Object.keys(tidy)) {
-    if (tidy[key] !== editing.shown[key]) patch[key] = fields[key];
+    if (tidy[key] !== open.shown[key]) patch[key] = fields[key];
   }
   els.editorSave.disabled = true;
   const changed = await commitPatches([
     {
-      id: editing.id,
+      id,
       patch: (now) => {
         // 고치는 사이 다른 기기에서 지웠더라도, 지금 저장하면 되살린다.
         const next = now.deletedAt ? { ...patch, deletedAt: null } : patch;
@@ -1798,10 +2101,35 @@ async function onEditorSubmit(event) {
       },
     },
   ]);
+  if (saving) {
+    if (!app || quick !== saving) return;
+    if (changed !== null) finishQuick(id, changed.length ? "saved" : "kept");
+    else stay(SAVE_FAILED);
+    return;
+  }
   els.editorSave.disabled = false;
   if (changed === null) return;
   els.editorDialog.close();
   if (changed.length) toast("고쳤습니다.", { duration: 2500 });
+}
+
+/** 편집 창을 연 뒤에 사람이 무언가 바꿨는가 */
+function editorTouched() {
+  const now = tidyFields(readEditor());
+  return Object.keys(now).some((key) => now[key] !== editing.start[key]);
+}
+
+/** 편집 창에 띄워 둔 항목이 보관소에서 그때와 같은 내용인가 (그 사이 다른 기기에서 고친 것을 받아 왔는지 볼 때) */
+function sameAsShown(item) {
+  const now = tidyFields({
+    url: item.url,
+    title: item.title,
+    folder: item.folder,
+    tags: item.tags.join(", "),
+    note: item.note,
+    isReading: item.isReading,
+  });
+  return Object.keys(now).every((key) => now[key] === editing.shown[key]);
 }
 
 async function copyText(text) {
@@ -1980,6 +2308,40 @@ function openSettings() {
   els.installSection.hidden = !installPrompt;
   els.settingsDialog.showModal();
   renderSettingsSync();
+}
+
+// ---------------------------------------------------------------- 저장 단추 달기 (안내)
+
+/**
+ * 브라우저에 저장 단추를 다는 방법을 보여 준다. 지금 쓰는 기기의 방법을 펼쳐 둔다.
+ * 단추의 코드와 단축어에 넣을 주소는 이 앱이 열려 있는 주소로 만든다 (js/core/incoming.js).
+ */
+function openSaveGuide() {
+  const appUrl = new URL("./", location.href).href;
+  const code = saveButtonCode(appUrl);
+  els.saveLink.href = code;
+  els.saveLinkHint.hidden = true;
+  els.saveCode.textContent = code;
+  els.shortcutAddress.textContent = shortcutPrefix(appUrl);
+  const device = guessDevice(navigator);
+  const parts = { desktop: els.saveGuideDesktop, ios: els.saveGuideIos, android: els.saveGuideAndroid };
+  for (const [name, part] of Object.entries(parts)) {
+    part.open = name === device;
+    part.classList.toggle("here", name === device);
+  }
+  els.saveGuideDialog.showModal();
+}
+
+/** 안내 창의 '복사' 단추: 알림은 창에 가려 보이지 않으므로, 단추의 글자로 결과를 알린다 */
+async function onGuideCopy(button) {
+  const label = button.dataset.label || button.textContent;
+  button.dataset.label = label;
+  const ok = await copyText(els[button.dataset.copy].textContent);
+  button.textContent = ok ? "복사했습니다" : "복사하지 못했습니다";
+  clearTimeout(button.copyTimer);
+  button.copyTimer = setTimeout(() => {
+    button.textContent = label;
+  }, 2000);
 }
 
 /** 가져오기 창의 '넣을 폴더' 칸이 있는 폴더를 제안하도록 한다 */
@@ -2217,10 +2579,24 @@ function bindEvents() {
   });
   els.editorDialog.addEventListener("close", () => {
     editing = null;
+    // 저장 창을 닫았다: 채우던 중이면 그만둔 것이고, 저장하던 중이면 끝날 때까지 알림으로 보여 준다.
+    // 이미 저장해 둔 주소였다면 '저장하지 않았다'가 아니라 '이미 저장되어 있다'가 맞다.
+    if (quick?.phase === "editing") leaveQuick(findByUrl(quick.url) ? "kept" : "cancel", { now: true });
+    else if (quick?.phase === "saving" && quick.kind !== "saving") showQuick("saving");
   });
+  els.quickOpen.addEventListener("click", endQuick);
 
   els.settingsButton.addEventListener("click", openSettings);
   els.syncButton.addEventListener("click", openSettings);
+  els.saveGuideButton.addEventListener("click", openSaveGuide);
+  els.saveLink.addEventListener("click", (event) => {
+    // 이 단추는 즐겨찾기 막대로 끌어다 놓는 것이다. 이 화면에서 누르면 아무 일도 하지 않고 방법을 알려 준다.
+    event.preventDefault();
+    els.saveLinkHint.hidden = false;
+  });
+  for (const button of els.saveGuideDialog.querySelectorAll("[data-copy]")) {
+    button.addEventListener("click", () => onGuideCopy(button));
+  }
   els.syncNowButton.addEventListener("click", () => app?.sync.request());
   els.retryFailedButton.addEventListener("click", () => app?.sync.request({ includeFailed: true }));
   els.fullSyncButton.addEventListener("click", async () => {
@@ -2264,8 +2640,8 @@ function bindEvents() {
   for (const button of document.querySelectorAll("[data-close]")) {
     button.addEventListener("click", () => button.closest("dialog").close());
   }
-  // 설정 창과 폴더 관리 창은 바깥을 눌러도 닫힌다. 내용을 적는 창은 실수로 닫히지 않게 그대로 둔다.
-  for (const dialog of [els.settingsDialog, els.foldersDialog]) {
+  // 설정 창, 폴더 관리 창, 안내 창은 바깥을 눌러도 닫힌다. 내용을 적는 창은 실수로 닫히지 않게 그대로 둔다.
+  for (const dialog of [els.settingsDialog, els.foldersDialog, els.saveGuideDialog]) {
     dialog.addEventListener("click", (event) => {
       if (event.target === dialog) dialog.close();
     });

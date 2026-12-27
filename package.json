@@ -1,6 +1,6 @@
 {
   "name": "gaegol-storage",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "개골저장소: 기기와 브라우저를 가리지 않는 개인 즐겨찾기 보관함",
   "type": "module",

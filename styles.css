@@ -1332,6 +1332,188 @@ a {
   display: none;
 }
 
+/* ---------- 저장 창 (저장 단추, 공유 목록, 단축어로 열었을 때) ---------- */
+
+/* 목록은 감추고 저장 창만 보인다. */
+html[data-mode="save"] .app {
+  display: none;
+}
+
+html[data-mode="save"] #editorDialog::backdrop {
+  background: var(--bg);
+}
+
+.quick h1 {
+  margin: 0;
+  color: var(--ink);
+  font-size: 20px;
+  letter-spacing: -0.01em;
+}
+
+/* 알림이 뜨면 제목으로 자리를 옮긴다 (화면을 읽어 주는 도구가 읽도록). 단추가 아니므로 테두리는 그리지 않는다. */
+.quick h1:focus {
+  outline: none;
+}
+
+.quick .btn {
+  margin-top: 6px;
+}
+
+/* ---------- 저장 단추 달기 (안내) ---------- */
+
+.guide {
+  gap: 10px;
+}
+
+.guide-lead {
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.guide-part {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.guide-part > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 48px;
+  padding: 0 14px;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+
+.guide-part > summary::-webkit-details-marker {
+  display: none;
+}
+
+.guide-part > summary::before {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-right: 2px solid var(--faint);
+  border-bottom: 2px solid var(--faint);
+  transform: rotate(-45deg);
+  transition: transform 0.15s ease;
+}
+
+.guide-part[open] > summary::before {
+  transform: rotate(45deg);
+}
+
+.guide-part > summary small {
+  color: var(--faint);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+/* 지금 쓰는 기기의 방법에 붙는 표시 */
+.guide-part.here > summary::after {
+  content: "지금 이 기기";
+  margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 980px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.guide-steps {
+  display: grid;
+  gap: 10px;
+  padding: 2px 16px 16px;
+  font-size: 15px;
+}
+
+.guide-steps h4 {
+  margin: 6px 0 0;
+  font-size: 15px;
+}
+
+.guide-steps ol {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding-left: 22px;
+}
+
+.guide-steps li small {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.guide-steps kbd {
+  padding: 1px 5px;
+  border: 1px solid var(--line-strong);
+  border-radius: 5px;
+  background: var(--surface-2);
+  font-family: inherit;
+  font-size: 12px;
+}
+
+.guide-note {
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.guide-drag {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin-top: 8px;
+}
+
+/* 즐겨찾기 막대로 끌어다 놓는 단추. 막대에 놓였을 때의 이름이 이 글자가 된다. */
+.save-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 40px;
+  padding: 0 18px;
+  border-radius: 980px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+  text-decoration: none;
+  cursor: grab;
+}
+
+.guide-copy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.guide-copy code {
+  flex: 1;
+  min-width: 0;
+  max-height: 4.8em;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  user-select: all;
+  -webkit-user-select: all;
+}
+
+.guide-copy .btn {
+  flex: none;
+}
+
 /* ---------- 폴더 관리 창 ---------- */
 
 .fm-bar {
@@ -1790,6 +1972,26 @@ a {
     max-height: 92dvh;
     margin: auto 0 0;
     border-radius: 18px 18px 0 0;
+  }
+
+  /* 저장 창: 작은 창이나 휴대폰에서는 화면을 가득 채운다 (뒤에 보일 것이 없다). */
+  html[data-mode="save"] #editorDialog {
+    height: 100vh;
+    height: 100dvh;
+    max-height: 100vh;
+    max-height: 100dvh;
+    margin: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+
+  html[data-mode="save"] #editorDialog > form {
+    flex: 1;
+  }
+
+  html[data-mode="save"] #editorDialog .dialog-body {
+    flex: 1;
+    align-content: start;
   }
 
   /* 좁은 화면: 윗줄에 선택 수와 '끝', 아랫줄에 할 일. 넘치면 줄을 바꿔 모두 보이게 한다. */

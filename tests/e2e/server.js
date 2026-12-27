@@ -55,6 +55,7 @@ function verifyJwt(token, secret) {
  *   state.rest: 시험이 바꿔 가며 쓴다
  *     'ok' | 'down'(연결 끊김) | 'push-down'(받기는 되고 올리기만 끊김) | 'hang'(답을 하지 않음)
  *     | 'unauthorized-once'(다음 한 번 401) | 'unauthorized'(계속 401)
+ *   state.delayMs: 데이터 통로가 이만큼 늦게 답한다 (느린 연결 흉내). 없거나 0 이면 바로 답한다.
  *   state.auth: 'ok' | 'down'(로그인 통로 연결 끊김)
  *   state.log: 받은 요청 기록
  */
@@ -151,6 +152,8 @@ export async function startServer({ pool, users, tokenSeconds = 3600, config = {
     }
     // 답을 하지 않고 붙잡아 둔다 (끊지도 않는다). 서버를 닫을 때 함께 정리된다.
     if (state.rest === "hang") return;
+    // 느린 연결 흉내: 정한 시간만큼 뒤에 답한다.
+    if (state.delayMs) await new Promise((resolve) => setTimeout(resolve, state.delayMs));
     if (!req.headers.apikey) return send(res, 401, { message: "No API key found in request" });
     const token = (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
     const claims = verifyJwt(token, secret);

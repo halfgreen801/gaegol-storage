@@ -14,5 +14,8 @@ try {
 }
 
 const file = fileURLToPath(new URL("./app.test.js", import.meta.url));
-const result = spawnSync(process.execPath, ["--test", "--test-concurrency=1", "--test-timeout=180000", file], { stdio: "inherit" });
+// --test-timeout 은 시험 하나뿐 아니라 파일 전체에도 걸린다 (넘으면 남은 시험을 돌리지 않고 파일이 실패한다).
+// 전체는 3~4분쯤 걸린다. 여기서는 파일 전체의 제한(12분)을 두고, 시험 하나의 제한(3분)은 app.test.js 안에 있다.
+const FILE_LIMIT = 12 * 60 * 1000;
+const result = spawnSync(process.execPath, ["--test", "--test-concurrency=1", `--test-timeout=${FILE_LIMIT}`, file], { stdio: "inherit" });
 process.exit(result.status ?? 1);

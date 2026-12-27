@@ -6,10 +6,12 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { createRequire } from "node:module";
-import { after, before, test } from "node:test";
+import { after, before, test as nodeTest } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { saveButtonCode } from "../../js/core/incoming.js";
 import { asUser, createTestDatabase } from "../support/db.js";
 import { startServer } from "./server.js";
 
@@ -28,21 +30,48 @@ const USERS = Array.from({ length: 40 }, (_, n) => ({
 let nextUser = 0;
 const freshUser = () => USERS[nextUser++];
 
+// 시험 하나는 3분 안에 끝나야 한다. 명령줄의 --test-timeout 은 시험 하나만이 아니라 이 파일 전체에도 걸리므로,
+// 그쪽은 넉넉히 두고(tests/e2e/run.js) 시험 하나의 제한은 여기서 둔다.
+const TEST_LIMIT = 180000;
+const test = (name, fn) => nodeTest(name, { timeout: TEST_LIMIT }, fn);
+
 let db;
 let server;
+let foreign; // 남의 사이트 (앱과 주소가 다르다). 저장 단추를 누르는 곳.
 let browser;
 const problems = [];
+
+const FOREIGN_TITLE = "남의 글 & 제목";
+
+/** 어떤 주소로 열어도 같은 글을 보여 주는 남의 사이트 */
+async function startForeign() {
+  const site = createServer((req, res) => {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(`<!doctype html><html lang="ko"><head><meta charset="utf-8"><title>남의 글 &amp; 제목</title></head><body><h1>남의 사이트</h1></body></html>`);
+  });
+  await new Promise((resolve) => site.listen(0, "127.0.0.1", resolve));
+  return {
+    url: `http://127.0.0.1:${site.address().port}`,
+    close: () =>
+      new Promise((resolve) => {
+        site.closeAllConnections?.();
+        site.close(() => resolve());
+      }),
+  };
+}
 
 before(async () => {
   await mkdir(OUT, { recursive: true });
   db = await createTestDatabase();
   for (const user of USERS) await db.addUser(user.id, user.email);
   server = await startServer({ pool: db.pool, users: USERS });
+  foreign = await startForeign();
   browser = await chromium.launch();
 });
 
 after(async () => {
   await browser?.close();
+  await foreign?.close();
   await server?.close();
   await db?.drop();
 });
@@ -59,7 +88,11 @@ async function device(options = {}) {
 }
 
 async function newPage(context) {
-  const page = await context.newPage();
+  return track(await context.newPage());
+}
+
+/** 이 창에서 브라우저가 알리는 문제를 모은다 (마지막 시험이 하나도 없는지 본다) */
+function track(page) {
   page.on("pageerror", (error) => problems.push(`[pageerror] ${error.message}`));
   page.on("console", (msg) => {
     if (msg.type() !== "error") return;
@@ -70,6 +103,38 @@ async function newPage(context) {
   });
   return page;
 }
+
+/**
+ * 남의 사이트의 페이지에 저장 단추를 달아 둔다. 즐겨찾기 막대에 달린 단추와 같은 코드가 그 페이지에서 돈다.
+ * blocked: 새 창을 열어 주지 않는 브라우저를 흉내 낸다.
+ */
+async function plantSaveButton(page, code, { blocked = false } = {}) {
+  await page.evaluate(
+    ([href, block]) => {
+      if (block) window.open = () => null;
+      const link = document.createElement("a");
+      link.id = "saveButton";
+      link.href = href;
+      link.textContent = "개골저장";
+      document.body.prepend(link);
+    },
+    [code, blocked],
+  );
+}
+
+/** 저장 단추를 눌러 새로 뜬 저장 창을 돌려준다 */
+async function pressSaveButton(context, page) {
+  const [popup] = await Promise.all([context.waitForEvent("page"), page.click("#saveButton")]);
+  return track(popup);
+}
+
+/** 저장 창이 끝난 뒤의 알림이 그 글로 떠 있기를 기다린다 */
+const quickNotice = (page, title) =>
+  page.waitForFunction(
+    (want) => !document.querySelector("#quickView").hidden && document.querySelector("#quickTitle").textContent === want,
+    title,
+    { timeout: 15000 },
+  );
 
 async function login(page, user, base = server.url) {
   await page.goto(base + "/");
@@ -727,53 +792,804 @@ test("내보낸 파일에 내용이 들어 있고, 백업 파일은 빈 보관�
   await second.context.close();
 });
 
-test("공유 메뉴나 저장 단추로 들어온 주소는 저장 창에 미리 들어가 있다", async () => {
+test("저장 단추: 보던 페이지의 주소와 제목이 채워진 작은 저장 창이 뜨고, 저장하면 서버에 올린 뒤 창이 닫힌다", async () => {
   const user = freshUser();
   const { context, page } = await device();
   await login(page, user);
   await phase(page, "idle");
+  const code = saveButtonCode(server.url + "/");
 
-  // 주소와 제목이 따로 온 경우
+  const other = await newPage(context);
+  await other.goto(foreign.url + "/article?id=7&utm_source=news#part");
+  await plantSaveButton(other, code);
+  const popup = await pressSaveButton(context, other);
+  await popup.waitForSelector("#editorDialog[open]");
+  assert.deepEqual(await popup.evaluate(() => [innerWidth, innerHeight]), [540, 720], "작은 창으로 뜬다");
+  assert.equal(new URL(popup.url()).search, "", "주소창의 꼬리표는 지운다");
+  assert.equal(await popup.textContent("#editorTitle"), "즐겨찾기 추가");
+  assert.equal(await popup.inputValue("#editorUrl"), foreign.url + "/article?id=7#part");
+  assert.equal(await popup.inputValue("#editorItemTitle"), FOREIGN_TITLE);
+  assert.equal(await popup.isVisible("#appView"), false, "목록은 보이지 않고 저장 창만 보인다");
+  assert.equal(await popup.evaluate(() => document.activeElement.id), "editorSave", "바로 저장을 누를 수 있다");
+  await popup.screenshot({ path: OUT + "save-window.png" });
+  await popup.check("#editorReading");
+  const gone = popup.waitForEvent("close");
+  await popup.click("#editorSave");
+  await gone;
+  // 창이 닫힌 때에는 이미 서버에 올라가 있다 (기다리지 않고 바로 본다).
+  assert.deepEqual(
+    (await rows(user)).map((r) => [r.url, r.title, r.is_reading]),
+    [[foreign.url + "/article?id=7#part", FOREIGN_TITLE, true]],
+  );
+  // 열어 두었던 보관함 창에도 나타난다.
+  await waitTitles(page, [FOREIGN_TITLE]);
+  assert.equal(other.url(), foreign.url + "/article?id=7&utm_source=news#part", "보던 페이지는 그대로다");
+
+  // 같은 페이지에서 다시 누르면 이미 저장한 주소라고 알려 준다. 저장 단추에 눌림 자리가 있어 Enter 로 끝난다.
+  const again = await pressSaveButton(context, other);
+  await again.waitForSelector("#editorDialog[open]");
+  assert.equal(await again.textContent("#editorTitle"), "즐겨찾기 고치기");
+  assert.match(await again.textContent("#editorNotice"), /이미 저장한 주소/);
+  assert.equal(await again.isChecked("#editorReading"), true);
+  assert.equal(await again.isVisible("#editorDelete"), false, "저장 창에서는 지우지 않는다");
+  const goneAgain = again.waitForEvent("close");
+  await again.keyboard.press("Enter");
+  await goneAgain;
+  assert.equal((await rows(user)).length, 1);
+
+  // 그만두면(Esc) 저장하지 않고 닫힌다.
+  await other.goto(foreign.url + "/second");
+  await plantSaveButton(other, code);
+  const third = await pressSaveButton(context, other);
+  await third.waitForSelector("#editorDialog[open]");
+  const goneThird = third.waitForEvent("close");
+  await third.keyboard.press("Escape");
+  await goneThird;
+  await page.waitForTimeout(300);
+  assert.equal((await rows(user)).length, 1, "그만두면 저장하지 않는다");
+  await context.close();
+});
+
+test("저장 단추: 새 창을 열지 못하면 같은 탭에서 저장 창을 열고, 끝나면 보던 페이지로 돌아간다 (로그인이 먼저 필요해도)", async () => {
+  const user = freshUser();
+  const { context, page } = await device();
+  const code = saveButtonCode(server.url + "/");
+
+  // 이 브라우저에서는 아직 로그인하지 않았다.
+  await page.goto(foreign.url + "/first");
+  await plantSaveButton(page, code, { blocked: true });
+  await page.click("#saveButton");
+  await page.waitForSelector("#loginView:not([hidden])");
+  assert.equal(await page.isVisible("#loginNotice"), true, "왜 로그인 화면이 떴는지 알려 준다");
+  // 비밀번호를 틀려도 저장하려던 주소는 남아 있다.
+  await page.fill("#loginEmail", user.email);
+  await page.fill("#loginPassword", "wrong-password");
+  await page.click("#loginSubmit");
+  await page.waitForSelector("#loginError:not([hidden])");
+  assert.equal(await page.isVisible("#loginNotice"), true);
+  await page.fill("#loginPassword", user.password);
+  await page.click("#loginSubmit");
+  await page.waitForSelector("#editorDialog[open]");
+  assert.equal(await page.inputValue("#editorUrl"), foreign.url + "/first");
+  assert.equal(await page.inputValue("#editorItemTitle"), FOREIGN_TITLE);
+  await page.click("#editorSave");
+  await page.waitForURL(foreign.url + "/first");
+  assert.deepEqual((await rows(user)).map((r) => r.url), [foreign.url + "/first"], "돌아왔을 때는 이미 서버에 올라가 있다");
+
+  // 그만두어도 보던 페이지로 돌아간다.
+  await page.goto(foreign.url + "/second");
+  await plantSaveButton(page, code, { blocked: true });
+  await page.click("#saveButton");
+  await page.waitForSelector("#editorDialog[open]");
+  await page.click("#editorDialog footer [data-close]");
+  await page.waitForURL(foreign.url + "/second");
+  assert.equal((await rows(user)).length, 1);
+  await context.close();
+});
+
+test("공유 목록·단축어로 들어온 주소는 저장 창에 미리 들어가 있고, 창이 닫히지 않는 곳에서는 끝났다는 알림이 남는다", async () => {
+  const user = freshUser();
+  const { context, page } = await device();
+  await login(page, user);
+  await phase(page, "idle");
+  const mode = () => page.evaluate(() => document.documentElement.dataset.mode ?? null);
+
+  // 주소와 제목이 따로 온 경우. 이 탭은 앞서 다른 화면을 본 탭이라 브라우저가 닫아 주지 않는다.
   await page.goto(server.url + "/index.html?url=" + encodeURIComponent("https://example.com/shared?utm_medium=social") + "&title=" + encodeURIComponent("공유한 글"));
   await page.waitForSelector("#editorDialog[open]");
   assert.equal(await page.inputValue("#editorUrl"), "https://example.com/shared");
   assert.equal(await page.inputValue("#editorItemTitle"), "공유한 글");
   assert.equal(new URL(page.url()).search, "", "주소창의 꼬리표는 지운다");
+  assert.equal(await mode(), "save");
   await page.click("#editorSave");
-  await closed(page, "editorDialog");
-  await waitRows(user, (r) => r.length === 1, "공유로 저장");
+  await quickNotice(page, "저장했습니다");
+  assert.equal((await rows(user)).length, 1, "알림이 떴을 때는 이미 서버에 올라가 있다");
+  await page.waitForTimeout(700);
+  assert.equal(page.isClosed(), false);
+  assert.equal(await page.isVisible("#quickView"), true, "닫히지 않는 창에는 알림이 남는다");
+  assert.match(await page.textContent("#quickText"), /닫으셔도 됩니다/);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "quickTitle", "알림으로 자리를 옮긴다 (화면을 읽어 주는 도구가 읽도록)");
+  await page.click("#quickOpen");
+  await waitTitles(page, ["공유한 글"]);
+  assert.equal(await mode(), null, "'보관함 열기'를 누르면 평소 화면이다");
+  assert.equal(await page.isVisible("#quickView"), false);
+  // 끝난 저장 요청은 잊는다: 화면을 새로 고쳐도 저장 창이 다시 뜨지 않는다.
+  await page.reload();
+  await waitTitles(page, ["공유한 글"]);
+  await phase(page, "idle");
+  assert.equal(await mode(), null);
+  assert.equal(await page.isVisible("#editorDialog"), false, "새로 고쳐도 저장 창이 다시 뜨지 않는다");
 
-  // 안드로이드처럼 주소가 글 속에 섞여 온 경우
+  // 안드로이드처럼 주소가 글 속에 섞여 온 경우. 그만두면 저장하지 않는다.
   await page.goto(server.url + "/?text=" + encodeURIComponent("이 글 보세요 https://example.com/in-text 추천!"));
   await page.waitForSelector("#editorDialog[open]");
   assert.equal(await page.inputValue("#editorUrl"), "https://example.com/in-text");
   assert.equal(await page.inputValue("#editorItemTitle"), "이 글 보세요 추천!");
-  await page.click("#editorDialog [data-close]");
+  await page.click("#editorDialog footer [data-close]");
+  await quickNotice(page, "저장하지 않았습니다");
+  await page.click("#quickOpen");
+  await waitTitles(page, ["공유한 글"]);
 
-  // 이미 저장한 주소
+  // 단축어가 주소를 다듬지 않고 그대로 붙여 연 경우: 주소 속의 & 와 # 뒤까지 모두 한 주소다.
+  await page.goto(server.url + "/?url=https://example.com/watch?v=abc&list=xyz#t=30");
+  await page.waitForSelector("#editorDialog[open]");
+  assert.equal(await page.inputValue("#editorUrl"), "https://example.com/watch?v=abc&list=xyz#t=30");
+  assert.equal(await page.inputValue("#editorItemTitle"), "", "단축어는 제목을 넘기지 않는다");
+  await page.fill("#editorItemTitle", "단축어로 저장");
+  await page.click("#editorSave");
+  await quickNotice(page, "저장했습니다");
+  assert.deepEqual((await rows(user)).map((r) => r.title).sort(), ["공유한 글", "단축어로 저장"]);
+
+  // 이미 저장한 주소 (www 와 끝의 / 만 다르다): 고치는 창으로 뜨고, 바꾼 것이 없으면 그대로 둔다.
   await page.goto(server.url + "/?url=" + encodeURIComponent("http://www.example.com/shared/"));
   await page.waitForSelector("#editorDialog[open]");
   assert.equal(await page.textContent("#editorTitle"), "즐겨찾기 고치기");
   assert.match(await page.textContent("#editorNotice"), /이미 저장한 주소/);
-  await page.click("#editorDialog [data-close]");
+  assert.equal(await page.inputValue("#editorItemTitle"), "공유한 글");
+  await page.click("#editorSave");
+  await quickNotice(page, "이미 저장되어 있습니다");
 
-  // 주소가 없는 글
+  // 이미 저장한 주소의 저장 창을 그냥 닫으면: '저장하지 않았다'가 아니라 '이미 저장되어 있다'고 알린다.
+  await page.goto(server.url + "/?url=" + encodeURIComponent("https://example.com/shared"));
+  await page.waitForSelector("#editorDialog[open]");
+  await page.keyboard.press("Escape");
+  await quickNotice(page, "이미 저장되어 있습니다");
+
+  // 이미 저장한 주소를 읽을거리로 바꿔 저장하면 고친 것이 올라간다.
+  await page.goto(server.url + "/?url=" + encodeURIComponent("https://example.com/shared"));
+  await page.waitForSelector("#editorDialog[open]");
+  await page.check("#editorReading");
+  await page.click("#editorSave");
+  await quickNotice(page, "저장했습니다");
+  assert.deepEqual((await rows(user)).filter((r) => r.is_reading).map((r) => r.title), ["공유한 글"]);
+  assert.equal((await rows(user)).length, 2, "겹쳐 저장하지 않는다");
+
+  // 로그인하지 않고 떠나 이 탭에 남아 있던 오래된 저장 요청은 버린다: 한참 뒤에 앱을 열어도 옛 페이지의 저장 창이 뜨지 않는다.
+  const leftBehind = (minutesAgo) =>
+    page.evaluate(
+      (ago) =>
+        sessionStorage.setItem(
+          "gaegol-storage:incoming",
+          JSON.stringify({ url: "https://example.com/left-behind", title: "두고 간 글", back: false, at: Date.now() - ago * 60000 }),
+        ),
+      minutesAgo,
+    );
+  await leftBehind(11);
+  await page.goto(server.url + "/");
+  await page.waitForSelector("#appView:not([hidden])");
+  await phase(page, "idle");
+  assert.equal(await mode(), null);
+  assert.equal(await page.isVisible("#editorDialog"), false, "오래된 저장 요청으로는 저장 창을 띄우지 않는다");
+  assert.equal(await page.evaluate(() => sessionStorage.getItem("gaegol-storage:incoming")), null, "버린 요청은 지운다");
+  // 방금 남긴 것이면 이어서 연다 (로그인하는 사이 화면을 새로 고친 경우).
+  await leftBehind(1);
+  await page.reload();
+  await page.waitForSelector("#editorDialog[open]");
+  assert.equal(await page.inputValue("#editorUrl"), "https://example.com/left-behind");
+  await page.keyboard.press("Escape");
+  await quickNotice(page, "저장하지 않았습니다");
+
+  // 주소가 없는 글: 저장 창을 띄우지 않고 알린다.
   await page.goto(server.url + "/?text=" + encodeURIComponent("주소 없는 글"));
   await page.waitForSelector(".toast");
   assert.match(await page.textContent("#toasts"), /웹 주소를 찾지 못했습니다/);
   assert.equal(await page.isVisible("#editorDialog"), false);
+  assert.equal(await page.isVisible("#appView"), true, "평소의 보관함 화면이다");
+  assert.equal(await mode(), null);
   await context.close();
 
-  // 로그인 전에 들어온 경우: 로그인한 뒤에 저장 창이 뜬다
+  // 로그인 전에 들어온 경우: 까닭을 알리고, 로그인한 뒤에 저장 창이 뜬다.
   const fresh = await device();
+  await fresh.page.goto(server.url + "/");
+  await fresh.page.waitForSelector("#loginView:not([hidden])");
+  assert.equal(await fresh.page.isVisible("#loginNotice"), false, "평소의 로그인 화면에는 안내가 없다");
   await fresh.page.goto(server.url + "/?url=" + encodeURIComponent("https://example.com/before-login") + "&title=" + encodeURIComponent("로그인 전 공유"));
   await fresh.page.waitForSelector("#loginView:not([hidden])");
+  assert.equal(await fresh.page.isVisible("#loginNotice"), true);
   await fresh.page.fill("#loginEmail", user.email);
   await fresh.page.fill("#loginPassword", user.password);
   await fresh.page.click("#loginSubmit");
   await fresh.page.waitForSelector("#editorDialog[open]");
   assert.equal(await fresh.page.inputValue("#editorUrl"), "https://example.com/before-login");
+  assert.equal(await fresh.page.inputValue("#editorItemTitle"), "로그인 전 공유");
+
+  // 저장 창을 채우던 중에 다른 창에서 로그아웃하면: 저장하려던 주소를 잊지 않고, 다시 로그인하면 저장 창이 이어진다.
+  const main = await newPage(fresh.context);
+  await main.goto(server.url + "/");
+  await main.waitForSelector("#appView:not([hidden])");
+  await logout(main);
+  await fresh.page.waitForSelector("#loginView:not([hidden])");
+  assert.equal(await fresh.page.isVisible("#loginNotice"), true);
+  assert.equal(await fresh.page.evaluate(() => document.documentElement.dataset.mode ?? null), null);
+  await fresh.page.fill("#loginEmail", user.email);
+  await fresh.page.fill("#loginPassword", user.password);
+  await fresh.page.click("#loginSubmit");
+  await fresh.page.waitForSelector("#editorDialog[open]");
+  assert.equal(await fresh.page.inputValue("#editorUrl"), "https://example.com/before-login");
+  assert.equal(await fresh.page.evaluate(() => document.documentElement.dataset.mode), "save");
+  await fresh.page.click("#editorSave");
+  await quickNotice(fresh.page, "저장했습니다");
+
+  // '저장'을 누른 뒤 서버의 목록을 받아 오기를 기다리는 사이에 로그인이 풀려도, 저장하려던 주소를 잊지 않는다.
+  try {
+    // (앞에서 저장 창이 다시 로그인했으므로, 같은 브라우저의 이 창도 로그인된 채로 열린다.)
+    await main.goto(server.url + "/");
+    await main.waitForSelector("#appView:not([hidden])");
+    await phase(main, "idle");
+    await main.click("#settingsButton");
+    await main.click("#logoutButton");
+    await main.waitForSelector("#askDialog[open]");
+    server.state.delayMs = 1500; // 받아 오기가 느리다
+    await fresh.page.goto(server.url + "/?url=" + encodeURIComponent("https://example.com/during-save") + "&title=" + encodeURIComponent("저장하던 글"));
+    await fresh.page.waitForSelector("#editorDialog[open]");
+    await fresh.page.click("#editorSave");
+    assert.equal(await fresh.page.textContent("#editorSave"), "저장하는 중…");
+    await main.click("#askOk");
+    await fresh.page.waitForSelector("#loginView:not([hidden])");
+    assert.equal(await fresh.page.isVisible("#loginNotice"), true, "다시 로그인하면 저장 창이 이어진다고 알린다");
+    server.state.delayMs = 0;
+    await fresh.page.fill("#loginEmail", user.email);
+    await fresh.page.fill("#loginPassword", user.password);
+    await fresh.page.click("#loginSubmit");
+    await fresh.page.waitForSelector("#editorDialog[open]");
+    assert.equal(await fresh.page.inputValue("#editorUrl"), "https://example.com/during-save");
+    assert.equal(await fresh.page.inputValue("#editorItemTitle"), "저장하던 글");
+    await fresh.page.click("#editorSave");
+    await quickNotice(fresh.page, "저장했습니다");
+    assert.equal((await rows(user)).filter((r) => r.url === "https://example.com/during-save").length, 1);
+  } finally {
+    server.state.delayMs = 0;
+  }
   await fresh.context.close();
+});
+
+test("저장 창: 서버에 올리지 못하면 창을 닫지 않고 '이 기기에만 저장했다'고 알리며, 올라가면 알림을 고친다", async () => {
+  const user = freshUser();
+  const own = await startServer({ pool: db.pool, users: [user], config: { requestTimeoutMs: 1500, saveWaitMs: 1200 } });
+  const { context, page } = await device();
+  try {
+    await login(page, user, own.url);
+    await phase(page, "idle");
+    const code = saveButtonCode(own.url + "/");
+    const other = await newPage(context);
+    await other.goto(foreign.url + "/unreachable");
+    await plantSaveButton(other, code);
+
+    // 서버와 연결이 끊겨 있다.
+    own.state.rest = "down";
+    const popup = await pressSaveButton(context, other);
+    await popup.waitForSelector("#editorDialog[open]");
+    await popup.click("#editorSave");
+    await quickNotice(popup, "이 기기에만 저장했습니다");
+    assert.match(await popup.textContent("#quickText"), /다른 기기에는 아직 보이지 않습니다/);
+    await popup.waitForTimeout(700);
+    assert.equal(popup.isClosed(), false, "올리지 못했으면 창을 닫지 않는다");
+    assert.equal((await rows(user)).length, 0);
+
+    // 연결이 돌아오면 저절로 올라가고 알림이 바뀐다.
+    own.state.rest = "ok";
+    await popup.evaluate(() => window.dispatchEvent(new Event("online")));
+    await quickNotice(popup, "저장했습니다");
+    assert.equal((await rows(user)).length, 1);
+    await popup.click("#quickOpen");
+    await waitTitles(popup, [FOREIGN_TITLE]);
+    await popup.close();
+
+    // 서버가 답을 하지 않는 경우: 정해진 시간만 기다린다. 기다리는 동안 창을 닫아도(Esc) 하던 일은 끝까지 한다.
+    own.state.rest = "hang";
+    await other.goto(foreign.url + "/no-answer");
+    await plantSaveButton(other, code);
+    const slow = await pressSaveButton(context, other);
+    await slow.waitForSelector("#editorDialog[open]");
+    const started = Date.now();
+    await slow.click("#editorSave");
+    assert.equal(await slow.textContent("#editorSave"), "저장하는 중…");
+    assert.equal(await slow.evaluate(() => document.querySelector("#editorForm").inert), true, "저장하는 동안에는 칸을 고칠 수 없다");
+    await slow.keyboard.press("Escape");
+    await quickNotice(slow, "저장하는 중…");
+    assert.equal(await slow.isVisible("#quickOpen"), false);
+    await quickNotice(slow, "이 기기에만 저장했습니다");
+    assert.ok(Date.now() - started < 8000, `기다리는 시간에 끝이 있다 (${Date.now() - started}ms)`);
+    assert.equal(slow.isClosed(), false);
+    assert.equal(await slow.isVisible("#quickOpen"), true);
+    assert.equal((await rows(user)).length, 1, "아직 올라가지 않았다");
+
+    // 보관함을 열면 올리지 못한 항목이 그대로 있고, 서버가 답하기 시작하면 올라간다.
+    await slow.click("#quickOpen");
+    await waitTitles(slow, [FOREIGN_TITLE, FOREIGN_TITLE]);
+    own.state.rest = "ok";
+    await syncNow(slow);
+    await waitRows(user, (r) => r.length === 2, "답하기 시작한 뒤 올라감");
+    await slow.close();
+
+    // 사람이 손을 써야 올라가는 경우 (서버가 로그인 정보를 받아 주지 않는다): 저절로 올라간다고 하지 않고, 할 일을 볼 곳을 알려 준다.
+    own.state.rest = "unauthorized";
+    await other.goto(foreign.url + "/needs-login");
+    await plantSaveButton(other, code);
+    const blocked = await pressSaveButton(context, other);
+    await blocked.waitForSelector("#editorDialog[open]");
+    await blocked.click("#editorSave");
+    await quickNotice(blocked, "이 기기에만 저장했습니다");
+    assert.match(await blocked.textContent("#quickText"), /화면 위쪽에 해야 할 일/);
+    assert.doesNotMatch(await blocked.textContent("#quickText"), /저절로/);
+    await blocked.click("#quickOpen");
+    await blocked.waitForSelector("#banner:not([hidden])");
+    assert.match(await blocked.textContent("#banner"), /다시 로그인이 필요합니다/);
+    own.state.rest = "ok";
+    await syncNow(blocked);
+    await waitRows(user, (r) => r.length === 3, "서버가 받아 주기 시작한 뒤 올라감");
+    await blocked.close();
+
+    // 이 기기에 적지 못한 경우 (브라우저의 보관소가 받아 주지 않는다): '저장'을 누르고 창을 닫았어도(Esc),
+    // 조용히 창을 닫지 않고 저장하지 못했다고 알린다. (일부러 낸 오류가 기록되므로 이 창은 문제 모으기에 넣지 않는다.)
+    own.state.delayMs = 600;
+    await other.goto(foreign.url + "/cannot-write");
+    await plantSaveButton(other, code);
+    const [broken] = await Promise.all([context.waitForEvent("page"), other.click("#saveButton")]);
+    await broken.waitForSelector("#editorDialog[open]");
+    await broken.evaluate(() => {
+      const put = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function (...args) {
+        if (this.name === "items") throw new Error("시험: 이 기기에 적지 못함");
+        return put.apply(this, args);
+      };
+    });
+    await broken.click("#editorSave");
+    await broken.keyboard.press("Escape");
+    await quickNotice(broken, "저장하는 중…");
+    await quickNotice(broken, "저장하지 못했습니다");
+    assert.match(await broken.textContent("#quickText"), /다시 저장해 주세요/);
+    await broken.waitForTimeout(700);
+    assert.equal(broken.isClosed(), false, "저장하지 못했으면 창을 닫지 않는다");
+    assert.equal(await broken.isVisible("#quickOpen"), true);
+    own.state.delayMs = 0;
+    await broken.close();
+    assert.equal((await rows(user)).length, 3);
+
+    // 서버가 그 항목만 받지 않는 경우 (서버의 규칙에 걸림): 저절로 올라간다고 하지 않고, 까닭을 볼 곳을 알려 준다.
+    await db.pool.query(`
+      create function public.test_refuse() returns trigger language plpgsql as $$
+      begin
+        if new.url like '%/refused-by-test%' then raise exception 'refused by test' using errcode = '23514'; end if;
+        return new;
+      end $$;
+      create trigger test_refuse before insert or update on public.storage_items for each row execute function public.test_refuse();
+    `);
+    await other.goto(foreign.url + "/refused-by-test");
+    await plantSaveButton(other, code);
+    const refused = await pressSaveButton(context, other);
+    await refused.waitForSelector("#editorDialog[open]");
+    await refused.click("#editorSave");
+    await quickNotice(refused, "이 기기에만 저장했습니다");
+    assert.match(await refused.textContent("#quickText"), /서버가 이 항목을 받지 않았습니다/);
+    await refused.waitForTimeout(700);
+    assert.equal(refused.isClosed(), false);
+    await refused.click("#quickOpen");
+    await refused.waitForSelector("#list .item-problem");
+    assert.match(await refused.textContent("#list .item-problem"), /refused by test/);
+    assert.equal((await rows(user)).length, 3, "받지 않은 항목은 서버에 없다");
+  } finally {
+    await db.pool.query("drop trigger if exists test_refuse on public.storage_items; drop function if exists public.test_refuse();");
+    await context.close();
+    await own.close();
+  }
+});
+
+test("저장 창: 다른 기기에서 이미 저장한 주소는 받아 온 뒤 알려 주어, 겹쳐 저장하지 않는다", async () => {
+  const user = freshUser();
+  const own = await startServer({ pool: db.pool, users: [user] });
+  const first = await device();
+  const second = await device();
+  const page = second.page;
+  const share = (path, title = "") => own.url + "/?url=" + encodeURIComponent("https://example.com/" + path) + (title ? "&title=" + encodeURIComponent(title) : "");
+  const editorTitle = (text) => page.waitForFunction((want) => document.querySelector("#editorTitle").textContent === want, text);
+  try {
+    // 두 기기 모두 로그인해 두었다. 둘째 기기는 그 뒤로 앱을 열지 않아, 첫 기기에서 저장한 것을 아직 모른다.
+    await login(page, user, own.url);
+    await phase(page, "idle");
+    await page.goto(foreign.url + "/elsewhere");
+    await login(first.page, user, own.url);
+    await phase(first.page, "idle");
+    const saveOnFirst = async (path, count) => {
+      own.state.delayMs = 0;
+      await add(first.page, { url: "https://example.com/" + path, title: "첫 기기에서 저장한 " + path });
+      await waitRows(user, (r) => r.length === count, "첫 기기에서 올라감");
+      // 둘째 기기는 연결이 느려, 서버에서 받아 오는 데 시간이 걸린다.
+      own.state.delayMs = 600;
+    };
+
+    // 1) 저장 창을 그대로 두면: 받아 온 뒤 '이미 저장한 주소'를 고치는 창으로 바뀐다.
+    await saveOnFirst("one", 1);
+    await page.goto(share("one", "둘째 기기에서 본 제목"));
+    await page.waitForSelector("#editorDialog[open]");
+    assert.equal(await page.textContent("#editorTitle"), "즐겨찾기 추가", "받아 오기 전에는 새 주소로 보인다");
+    await editorTitle("즐겨찾기 고치기");
+    assert.match(await page.textContent("#editorNotice"), /이미 저장한 주소/);
+    assert.equal(await page.inputValue("#editorItemTitle"), "첫 기기에서 저장한 one", "저장해 둔 제목을 보여 준다");
+    await page.click("#editorSave");
+    await quickNotice(page, "이미 저장되어 있습니다");
+
+    // 2) 받아 오기 전에 곧바로 '저장'을 누르면: 받아 올 때까지 기다렸다가 알려 준다.
+    await saveOnFirst("two", 2);
+    await page.goto(share("two"));
+    await page.waitForSelector("#editorDialog[open]");
+    await page.click("#editorSave");
+    assert.equal(await page.textContent("#editorSave"), "저장하는 중…");
+    await page.waitForSelector("#editorUrlError:not([hidden])");
+    assert.match(await page.textContent("#editorUrlError"), /이미 저장한 주소입니다/);
+    assert.equal(await page.textContent("#editorSave"), "저장", "다시 손볼 수 있게 풀어 준다");
+    await page.click("#editorUrlError button");
+    await editorTitle("즐겨찾기 고치기");
+    assert.equal(await page.inputValue("#editorItemTitle"), "첫 기기에서 저장한 two");
+    await page.click("#editorSave");
+    await quickNotice(page, "이미 저장되어 있습니다");
+
+    // 3) 받아 오기 전에 무언가 적었다면 창을 바꾸지 않고, '저장'을 누를 때 알려 준다.
+    await saveOnFirst("three", 3);
+    await page.goto(share("three"));
+    await page.waitForSelector("#editorDialog[open]");
+    await page.fill("#editorNote", "적던 메모");
+    await first.page.waitForTimeout(2500);
+    assert.equal(await page.textContent("#editorTitle"), "즐겨찾기 추가", "적던 내용을 지우지 않는다");
+    assert.equal(await page.inputValue("#editorNote"), "적던 메모");
+    await page.click("#editorSave");
+    await page.waitForSelector("#editorUrlError:not([hidden])");
+    assert.match(await page.textContent("#editorUrlError"), /이미 저장한 주소입니다/);
+
+    // 4) '저장'을 누르고 곧바로 창을 닫아도(Esc): 받아 온 뒤 이미 저장되어 있다고 알린다 (저장하지 않았다고 하지 않는다).
+    await saveOnFirst("four", 4);
+    await page.goto(share("four"));
+    await page.waitForSelector("#editorDialog[open]");
+    await page.click("#editorSave");
+    await page.keyboard.press("Escape");
+    await quickNotice(page, "저장하는 중…");
+    await quickNotice(page, "이미 저장되어 있습니다");
+
+    assert.deepEqual(
+      (await rows(user)).map((r) => r.url).sort(),
+      ["https://example.com/four", "https://example.com/one", "https://example.com/three", "https://example.com/two"],
+      "겹쳐 저장한 줄이 없다",
+    );
+  } finally {
+    await first.context.close();
+    await second.context.close();
+    await own.close();
+  }
+});
+
+test("저장 창: 이 기기의 사본이 오래됐어도, 다른 기기에서 고치거나 지운 것을 받아 온 뒤에 반영한다", async () => {
+  const user = freshUser();
+  const own = await startServer({ pool: db.pool, users: [user] });
+  // 받아 오기를 거의 기다려 주지 않는 설정 (받아 오기가 기다리는 시간보다 느린 연결을 흉내 낸다)
+  const hasty = await startServer({ pool: db.pool, users: [user], config: { pullWaitMs: 100 } });
+  const second = await device();
+  const third = await device();
+  const page = second.page;
+  const url = (path) => "https://example.com/" + path;
+  const share = (path, title = "", base = own.url) => base + "/?url=" + encodeURIComponent(url(path)) + (title ? "&title=" + encodeURIComponent(title) : "");
+  const editorTitle = (target, text) => target.waitForFunction((want) => document.querySelector("#editorTitle").textContent === want, text);
+  const COLUMNS = "title, folder, tags, note, is_reading, deleted_at is not null as deleted, url";
+  const row = async (path) => (await rows(user, COLUMNS)).filter((r) => r.url === url(path));
+  /** 다른 기기가 서버의 항목을 고쳤다 (set: SQL 의 고칠 내용) */
+  const elsewhere = (path, set, values = []) =>
+    asUser(db.pool, user.id, (c) => c.query(`update public.storage_items set ${set} where url = $1`, [url(path), ...values]));
+  const editElsewhere = (path, set, values) => elsewhere(path, set + ", edited_at = clock_timestamp()", values);
+  const trashElsewhere = (path) => elsewhere(path, "deleted_at = clock_timestamp(), edited_at = clock_timestamp()");
+  /** 이 기기가 앱을 떠난다: 이때부터 서버의 변경을 모른다 (저장 단추만 쓰는 브라우저가 늘 이렇다) */
+  const away = (target) => target.goto(foreign.url + "/elsewhere");
+  try {
+    await login(page, user, own.url);
+    for (const [path, title] of [
+      ["stale", "처음 제목"],
+      ["gone", "지울 글"],
+      ["back-again", "되살릴 글"],
+      ["gone-late", "늦게 알게 될 글"],
+      ["gone-ahead", "시계가 앞선 기기가 지울 글"],
+      ["untitled", ""], // 단축어로 저장해 제목이 없는 항목
+    ]) {
+      await add(page, { url: url(path), title });
+    }
+    await waitRows(user, (r) => r.length === 6, "서버에 올라감");
+    await phase(page, "idle");
+    await login(third.page, user, hasty.url);
+    await third.page.waitForFunction(() => document.querySelector("#listCount").textContent === "6개");
+    await phase(third.page, "idle");
+    await away(page);
+    await away(third.page);
+
+    // 1) 다른 기기에서 폴더에 넣고 메모를 적었다. 저장 단추를 누르면 오래된 내용으로 창이 뜨지만,
+    //    받아 온 뒤에는 고친 내용으로 바뀐다 (커서를 둔 칸에서 내쫓지 않는다).
+    await editElsewhere("stale", "folder = $2, note = $3", ["개발", "다른 기기에서 적은 메모"]);
+    own.state.delayMs = 600;
+    await page.goto(share("stale"));
+    await page.waitForSelector("#editorDialog[open]");
+    assert.equal(await page.textContent("#editorTitle"), "즐겨찾기 고치기");
+    assert.equal(await page.inputValue("#editorNote"), "", "받아 오기 전에는 이 기기의 오래된 내용이다");
+    await page.focus("#editorTags");
+    await page.waitForFunction(() => document.querySelector("#editorNote").value === "다른 기기에서 적은 메모");
+    assert.equal(await page.inputValue("#editorFolder"), "개발");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "editorTags", "커서를 둔 칸에서 내쫓지 않는다");
+    await page.keyboard.press("Escape");
+    await quickNotice(page, "이미 저장되어 있습니다");
+
+    // 제목 없이 저장해 둔 항목에는 지금 보는 페이지의 제목을 채워 준다. 그것은 사람이 적은 것이 아니므로,
+    // 받아 온 뒤에 다른 기기에서 고친 내용으로 바꿔 보여 주는 일을 막지 않는다 (채운 제목은 그대로 둔다).
+    await away(page);
+    await editElsewhere("untitled", "folder = $2", ["개발"]);
+    await page.goto(share("untitled", "지금 본 제목"));
+    await page.waitForSelector("#editorDialog[open]");
+    assert.equal(await page.inputValue("#editorItemTitle"), "지금 본 제목");
+    assert.equal(await page.inputValue("#editorFolder"), "", "받아 오기 전이다");
+    await page.waitForFunction(() => document.querySelector("#editorFolder").value === "개발");
+    assert.equal(await page.inputValue("#editorItemTitle"), "지금 본 제목");
+    await page.click("#editorSave");
+    await quickNotice(page, "저장했습니다");
+    assert.deepEqual(
+      (await row("untitled")).map((r) => [r.title, r.folder]),
+      [["지금 본 제목", "개발"]],
+    );
+
+    // 2) 받아 오기 전에 곧바로 한 칸만 바꿔 '저장'을 눌러도: 다른 기기에서 고친 나머지 칸을 옛 내용으로 덮지 않는다.
+    await away(page);
+    await editElsewhere("stale", "note = $2, tags = $3", ["두 번째 메모", ["가", "나"]]);
+    await page.goto(share("stale"));
+    await page.waitForSelector("#editorDialog[open]");
+    assert.equal(await page.inputValue("#editorNote"), "다른 기기에서 적은 메모", "아직 받아 오기 전이다");
+    await page.check("#editorReading");
+    await page.click("#editorSave");
+    await quickNotice(page, "저장했습니다");
+    assert.deepEqual(await row("stale"), [
+      { title: "처음 제목", folder: "개발", tags: ["가", "나"], note: "두 번째 메모", is_reading: true, deleted: false, url: url("stale") },
+    ]);
+
+    // 3) 다른 기기에서 지운 주소: 받아 온 뒤에는 새로 저장하는 창으로 바뀐다. 그냥 닫으면 '저장하지 않았다'가 맞다.
+    await away(page);
+    await trashElsewhere("gone");
+    await page.goto(share("gone", "지금 본 제목"));
+    await page.waitForSelector("#editorDialog[open]");
+    assert.equal(await page.textContent("#editorTitle"), "즐겨찾기 고치기", "받아 오기 전에는 저장되어 있는 줄 안다");
+    await editorTitle(page, "즐겨찾기 추가");
+    assert.equal(await page.inputValue("#editorItemTitle"), "지금 본 제목");
+    assert.equal(await page.isVisible("#editorNotice"), false);
+    await page.keyboard.press("Escape");
+    await quickNotice(page, "저장하지 않았습니다");
+
+    // 4) 지운 줄 모르고 곧바로 '저장'을 누르면: 받아 온 뒤 되살려 저장한다 (휴지통에 둔 채 '이미 저장되어 있다'고 하지 않는다).
+    await away(page);
+    await trashElsewhere("back-again");
+    await page.goto(share("back-again"));
+    await page.waitForSelector("#editorDialog[open]");
+    assert.equal(await page.textContent("#editorTitle"), "즐겨찾기 고치기");
+    await page.click("#editorSave");
+    await quickNotice(page, "저장했습니다");
+    assert.deepEqual((await row("back-again")).map((r) => r.deleted), [false], "되살아났고, 겹쳐 저장하지 않았다");
+
+    // 5) 받아 오기가 기다려 주는 시간보다 늦어도: 올리고 보니 지워진 항목이면 되살린 뒤에 '저장했다'고 한다.
+    await trashElsewhere("gone-late");
+    hasty.state.delayMs = 600;
+    await third.page.goto(share("gone-late", "", hasty.url));
+    await third.page.waitForSelector("#editorDialog[open]");
+    assert.equal(await third.page.textContent("#editorTitle"), "즐겨찾기 고치기");
+    await third.page.click("#editorSave");
+    await quickNotice(third.page, "저장했습니다");
+    assert.deepEqual((await row("gone-late")).map((r) => r.deleted), [false]);
+
+    // 6) 지운 기기의 시계가 앞서 있었어도(지운 시각이 지금보다 나중으로 적혀 있어도) 되살리기가 이긴다:
+    //    받아 온 삭제보다 늦은 시각으로 적어 올리기 때문이다.
+    await away(third.page);
+    await elsewhere("gone-ahead", "deleted_at = clock_timestamp(), edited_at = clock_timestamp() + interval '3 minutes'");
+    await third.page.goto(share("gone-ahead", "", hasty.url));
+    await third.page.waitForSelector("#editorDialog[open]");
+    assert.equal(await third.page.textContent("#editorTitle"), "즐겨찾기 고치기");
+    await third.page.click("#editorSave");
+    await quickNotice(third.page, "저장했습니다");
+    assert.deepEqual((await row("gone-ahead")).map((r) => r.deleted), [false]);
+
+    // 7) 올리지 못하고 있는 사이에 다른 기기에서 지운 것이 이기면: 연결이 돌아와도 '저장했다'고 고쳐 알리지 않는다.
+    own.state.delayMs = 0;
+    own.state.rest = "down";
+    await page.goto(share("stale"));
+    await page.waitForSelector("#editorDialog[open]");
+    await page.fill("#editorNote", "연결이 끊긴 채 고친 메모");
+    await page.click("#editorSave");
+    await quickNotice(page, "이 기기에만 저장했습니다");
+    await elsewhere("stale", "deleted_at = clock_timestamp(), edited_at = clock_timestamp() + interval '1 minute'");
+    own.state.rest = "ok";
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await quickNotice(page, "저장하지 못했습니다");
+    assert.match(await page.textContent("#quickText"), /휴지통/);
+    assert.deepEqual((await row("stale")).map((r) => r.deleted), [true]);
+  } finally {
+    await second.context.close();
+    await third.context.close();
+    await own.close();
+    await hasty.close();
+  }
+});
+
+test("저장 창: 같은 브라우저의 다른 창이 서버와 맞추는 중이어도, 받아 온 뒤에 저장해 겹쳐 저장하지 않는다", async () => {
+  const user = freshUser();
+  const first = await device();
+  const second = await device();
+  const main = second.page;
+  try {
+    await login(main, user);
+    await phase(main, "idle");
+    await login(first.page, user);
+    await phase(first.page, "idle");
+    await add(first.page, { url: "https://example.com/while-busy", title: "첫 기기에서 저장" });
+    await waitRows(user, (r) => r.length === 1, "첫 기기에서 올라감");
+
+    // 보관함을 열어 둔 창이 맞추는 중이다 (맞추는 동안 쥐고 있는 차례를 시험이 대신 쥔다).
+    await main.evaluate(
+      (name) =>
+        new Promise((held) => {
+          navigator.locks.request(name, () => {
+            held();
+            return new Promise((release) => {
+              window.releaseSync = release;
+            });
+          });
+        }),
+      "gaegol-storage-sync:" + user.id,
+    );
+
+    // 그 사이 저장 창이 떴고, 곧바로 '저장'을 눌렀다.
+    const popup = await newPage(second.context);
+    await popup.goto(server.url + "/?url=" + encodeURIComponent("https://example.com/while-busy"));
+    await popup.waitForSelector("#editorDialog[open]");
+    assert.equal(await popup.textContent("#editorTitle"), "즐겨찾기 추가", "아직 받아 오지 못해 새 주소로 보인다");
+    await popup.click("#editorSave");
+    await popup.waitForTimeout(900);
+    assert.equal(await popup.textContent("#editorSave"), "저장하는 중…", "차례를 기다린다");
+    await main.evaluate(() => window.releaseSync());
+    await popup.waitForSelector("#editorUrlError:not([hidden])");
+    assert.match(await popup.textContent("#editorUrlError"), /이미 저장한 주소입니다/);
+    assert.equal((await rows(user)).length, 1, "겹쳐 저장하지 않는다");
+  } finally {
+    await first.context.close();
+    await second.context.close();
+  }
+});
+
+test("'저장 단추 달기' 안내: 쓰는 기기의 방법이 펼쳐져 있고, 단추의 코드와 단축어에 넣을 주소를 그대로 가져갈 수 있다", async () => {
+  const user = freshUser();
+  const code = saveButtonCode(server.url + "/");
+  const openGuide = async (page) => {
+    await page.click("#settingsButton");
+    await page.click("#saveGuideButton");
+    await page.waitForSelector("#saveGuideDialog[open]");
+  };
+  const openParts = (page) => page.$$eval("#saveGuideDialog details", (nodes) => nodes.filter((n) => n.open).map((n) => n.id));
+  const fits = (page) => page.$eval("#saveGuideDialog", (dialog) => dialog.scrollWidth <= dialog.clientWidth && document.documentElement.scrollWidth <= document.documentElement.clientWidth);
+
+  const { context, page } = await device({ permissions: ["clipboard-read", "clipboard-write"] });
+  await login(page, user);
+  await openGuide(page);
+  assert.deepEqual(await openParts(page), ["saveGuideDesktop"], "컴퓨터에서는 컴퓨터의 방법이 펼쳐져 있다");
+  assert.equal(await page.getAttribute("#saveLink", "href"), code);
+  assert.equal(await page.textContent("#saveCode"), code);
+  assert.equal(await page.textContent("#shortcutAddress"), server.url + "/?url=");
+  await page.screenshot({ path: OUT + "guide-desktop.png" });
+
+  // 초록 단추를 끌면 브라우저가 단추의 코드를 주소로 들고 간다 (즐겨찾기 막대는 그것을 저장한다).
+  await page.evaluate(() => {
+    window.draggedAddress = null;
+    document.addEventListener("dragstart", (event) => (window.draggedAddress = event.dataTransfer.getData("text/uri-list")), { once: true });
+  });
+  const box = await page.locator("#saveLink").boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width / 2 + 40, box.y - 80, { steps: 6 });
+  await page.mouse.up();
+  // 브라우저는 주소 속의 따옴표 같은 글자를 %22 처럼 바꿔 적어 두었다가, 누를 때 되돌려 실행한다.
+  assert.equal(decodeURIComponent(await page.evaluate(() => window.draggedAddress)), code);
+
+  // 이 화면에서 누르면 아무 데도 가지 않고, 끌어다 놓으라고 알려 준다.
+  assert.equal(await page.isVisible("#saveLinkHint"), false);
+  await page.click("#saveLink");
+  assert.equal(await page.isVisible("#saveLinkHint"), true);
+  assert.equal(page.url(), server.url + "/");
+  assert.equal(context.pages().length, 1, "새 창도 뜨지 않는다");
+
+  // 복사 단추
+  const copyCode = '#saveGuideDesktop [data-copy="saveCode"]';
+  await page.click(copyCode);
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), code);
+  assert.equal(await page.textContent(copyCode), "복사했습니다");
+  await page.click("#saveGuideIos summary");
+  await page.click('[data-copy="shortcutAddress"]');
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), server.url + "/?url=");
+  await page.waitForFunction((selector) => document.querySelector(selector).textContent === "코드 복사", copyCode);
+  await page.click("#saveGuideDialog [data-close]");
+  await closed(page, "saveGuideDialog");
+  assert.equal(await page.isVisible("#settingsDialog"), true, "안내를 닫으면 설정 창으로 돌아온다");
+  await context.close();
+
+  // 아이패드에서는 아이패드의 방법이, 갤럭시에서는 갤럭시의 방법이 펼쳐져 있다.
+  const pad = await device({
+    viewport: { width: 820, height: 1180 },
+    isMobile: true,
+    hasTouch: true,
+    userAgent: "Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+  });
+  await login(pad.page, user);
+  await openGuide(pad.page);
+  assert.deepEqual(await openParts(pad.page), ["saveGuideIos"]);
+  assert.equal(await fits(pad.page), true, "태블릿에서 옆으로 넘치지 않는다");
+  await pad.page.screenshot({ path: OUT + "guide-ipad.png" });
+  await pad.context.close();
+
+  const galaxy = await device({
+    viewport: { width: 360, height: 780 },
+    isMobile: true,
+    hasTouch: true,
+    userAgent: "Mozilla/5.0 (Linux; Android 14; SAMSUNG SM-S921N) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/25.0 Chrome/121.0.0.0 Mobile Safari/537.36",
+  });
+  await login(galaxy.page, user);
+  await openGuide(galaxy.page);
+  assert.deepEqual(await openParts(galaxy.page), ["saveGuideAndroid"]);
+  assert.equal(await fits(galaxy.page), true, "좁은 휴대폰에서 옆으로 넘치지 않는다");
+  await galaxy.page.screenshot({ path: OUT + "guide-galaxy.png" });
+  // 다른 기기의 방법도 펼쳐 볼 수 있고, 펼쳐도 옆으로 넘치지 않는다.
+  await galaxy.page.click("#saveGuideIos summary");
+  await galaxy.page.click("#saveGuideDesktop summary");
+  assert.equal(await fits(galaxy.page), true, "모두 펼쳐도 옆으로 넘치지 않는다");
+  await galaxy.context.close();
+});
+
+test("저장 창 모양: 휴대폰에서는 화면을 가득 채우고, 제목과 주소가 길어도 '저장'이 화면 안에 있다", async () => {
+  const user = freshUser();
+  const longTitle = "제목이 아주 길어서 한 줄에 다 들어가지 않는 글 ".repeat(6).trim();
+  const share = server.url + "/?title=" + encodeURIComponent(longTitle) + "&text=" + encodeURIComponent("https://example.com/a-very-long-path/" + "segment-".repeat(30));
+  const sizes = [
+    { name: "phone", viewport: { width: 412, height: 915 }, colorScheme: "light", done: "저장했습니다" },
+    // 둘째 기기에서는 이미 저장한 주소라는 안내가 더 붙는다 (내용이 더 길다).
+    { name: "phone-small-dark", viewport: { width: 360, height: 640 }, colorScheme: "dark", done: "이미 저장되어 있습니다" },
+  ];
+  for (const size of sizes) {
+    const { context, page } = await device({ viewport: size.viewport, colorScheme: size.colorScheme, isMobile: true, hasTouch: true });
+    await login(page, user);
+    await phase(page, "idle");
+    await page.goto(share);
+    await page.waitForSelector("#editorDialog[open]");
+    const { width, height } = size.viewport;
+    const box = await page.locator("#editorDialog").boundingBox();
+    assert.deepEqual([box.x, box.y, box.width, box.height], [0, 0, width, height], `${size.name}: 저장 창이 화면을 가득 채운다`);
+    const save = await page.locator("#editorSave").boundingBox();
+    assert.ok(save.x >= 0 && save.x + save.width <= width && save.y >= 0 && save.y + save.height <= height, `${size.name}: 저장 단추가 화면 안에 있다 ${JSON.stringify(save)}`);
+    const overflow = await page.evaluate(() => [
+      document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      document.querySelector("#editorDialog .dialog-body").scrollWidth - document.querySelector("#editorDialog .dialog-body").clientWidth,
+    ]);
+    assert.deepEqual(overflow, [0, 0], `${size.name}: 옆으로 넘치지 않는다`);
+    await page.screenshot({ path: OUT + `save-${size.name}.png` });
+    await page.click("#editorSave");
+    await quickNotice(page, size.done);
+    await page.screenshot({ path: OUT + `save-${size.name}-done.png` });
+    await context.close();
+  }
+  assert.equal((await rows(user)).length, 1);
 });
 
 test("같은 기기의 다른 창에도 바로 나타난다", async () => {
@@ -874,6 +1690,21 @@ test("항목이 수천 개여도 받아서 보여 주고, 내려가면 이어서
   await waitTitles(page, ["글 2999"]);
   console.log(`      3,000개 받기 ${took}ms, 찾기 ${Date.now() - searchStarted}ms`);
   assert.ok(took < 20000);
+
+  // 저장 창에서는 목록이 감춰져 있다. 보이지 않는 목록을 끝까지 그리느라 저장 창이 느려지면 안 된다.
+  await page.goto(server.url + "/?url=" + encodeURIComponent("https://example.com/with-many"));
+  await page.waitForSelector("#editorDialog[open]");
+  await page.waitForTimeout(600);
+  const hidden = await page.$$eval("#list .item", (n) => n.length);
+  assert.ok(hidden <= 80, `감춰진 목록은 첫 묶음만 그린다 (${hidden})`);
+  await page.keyboard.press("Escape");
+  await quickNotice(page, "저장하지 않았습니다");
+  await page.click("#quickOpen");
+  await page.waitForFunction(() => !document.querySelector("#appView").hidden && document.querySelectorAll("#list .item").length >= 80);
+  // 보관함으로 돌아오면 평소처럼 내려가는 만큼 이어서 그린다.
+  const shown = await page.$$eval("#list .item", (n) => n.length);
+  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+  await page.waitForFunction((n) => document.querySelectorAll("#list .item").length > n, shown);
   await context.close();
 });
 
