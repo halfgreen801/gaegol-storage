@@ -1645,7 +1645,10 @@ test("지식창고 연결: 열쇠는 만든 직후에만 보이고, 그 열쇠�
 
   // 설정 창을 닫으면 열쇠는 화면과 기억에서 사라진다. 다시 열어도 볼 수 없다.
   await closeSettings(page);
-  assert.equal(await page.evaluate((key) => document.documentElement.innerHTML.includes(key), first), false, "닫은 뒤에는 화면 어디에도 열쇠가 없다");
+  // 창이 닫혔다는 알림(close)은 닫힌 바로 다음 순간에 온다. 앱은 그때 열쇠를 지우므로 그 순간까지만 기다린다.
+  await page
+    .waitForFunction((key) => !document.documentElement.innerHTML.includes(key), first, { timeout: 3000 })
+    .catch(() => assert.fail("닫은 뒤에는 화면 어디에도 열쇠가 없다"));
   await openWikiSettings(page);
   assert.equal(await page.isVisible("#wikiFresh"), false);
   assert.equal(await page.textContent("#wikiKeyText"), "");
