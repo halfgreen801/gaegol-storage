@@ -4,7 +4,7 @@
 // 쓰는 법: npm run test:e2e   (Playwright 와 PostgreSQL 이 있는 환경에서)
 
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
@@ -22,13 +22,17 @@ const OUT = fileURLToPath(new URL("./output/", import.meta.url));
 const AUTH_KEY = "gaegol-storage-auth";
 const LAST_USER_KEY = "gaegol-storage:last-user";
 
-const USERS = Array.from({ length: 40 }, (_, n) => ({
+const USERS = Array.from({ length: 60 }, (_, n) => ({
   id: `00000000-0000-4000-8000-${String(n + 1).padStart(12, "0")}`,
   email: `user${n + 1}@example.com`,
   password: `password-${n + 1}`,
 }));
 let nextUser = 0;
-const freshUser = () => USERS[nextUser++];
+const freshUser = () => {
+  // 시험을 늘리다 계정이 모자라면 엉뚱한 곳에서 실패하므로, 여기서 바로 알린다
+  if (nextUser >= USERS.length) throw new Error("시험용 계정이 모자랍니다. USERS 의 수를 늘려 주세요.");
+  return USERS[nextUser++];
+};
 
 // 시험 하나는 3분 안에 끝나야 한다. 명령줄의 --test-timeout 은 시험 하나만이 아니라 이 파일 전체에도 걸리므로,
 // 그쪽은 넉넉히 두고(tests/e2e/run.js) 시험 하나의 제한은 여기서 둔다.
@@ -42,6 +46,7 @@ let browser;
 const problems = [];
 
 const FOREIGN_TITLE = "남의 글 & 제목";
+const WIKI_REPO = "some-owner/some-wiki";
 
 /** 어떤 주소로 열어도 같은 글을 보여 주는 남의 사이트 */
 async function startForeign() {
@@ -64,7 +69,7 @@ before(async () => {
   await mkdir(OUT, { recursive: true });
   db = await createTestDatabase();
   for (const user of USERS) await db.addUser(user.id, user.email);
-  server = await startServer({ pool: db.pool, users: USERS });
+  server = await startServer({ pool: db.pool, users: USERS, config: { wikiRepo: WIKI_REPO } });
   foreign = await startForeign();
   browser = await chromium.launch();
 });
@@ -1556,6 +1561,370 @@ test("'저장 단추 달기' 안내: 쓰는 기기의 방법이 펼쳐져 있고
   await galaxy.page.click("#saveGuideDesktop summary");
   assert.equal(await fits(galaxy.page), true, "모두 펼쳐도 옆으로 넘치지 않는다");
   await galaxy.context.close();
+});
+
+// ------------------------------------------------------------ 지식창고 연결 (설정 창)
+
+const WIKI_NONE = "열쇠가 없습니다. 지식창고가 읽을거리를 가져가지 못합니다.";
+const sha256Hex = (text) => createHash("sha256").update(text, "utf8").digest("hex");
+
+/** 지식창고가 하듯, 로그인 없이 열쇠만으로 읽을거리 목록을 청한다 */
+async function readQueue(base, anonKey, key) {
+  const response = await fetch(base + "/rest/v1/rpc/storage_reading_queue", {
+    method: "POST",
+    headers: { apikey: anonKey, authorization: "Bearer " + anonKey, "content-type": "application/json" },
+    body: JSON.stringify({ wiki_key: key }),
+  });
+  return { status: response.status, body: await response.json() };
+}
+
+const wikiLine = (page) => page.textContent("#wikiLine");
+const waitWikiLine = (page, pattern) =>
+  page.waitForFunction((source) => new RegExp(source).test(document.querySelector("#wikiLine").textContent), pattern.source, { timeout: 15000 });
+
+async function openWikiSettings(page) {
+  await page.click("#settingsButton");
+  await page.waitForSelector("#settingsDialog[open]");
+  await page.waitForFunction(() => document.querySelector("#wikiLine").textContent !== "확인하는 중…");
+}
+
+async function closeSettings(page) {
+  await page.click("#settingsDialog [data-close]");
+  await closed(page, "settingsDialog");
+}
+
+test("지식창고 연결: 열쇠는 만든 직후에만 보이고, 그 열쇠로는 읽을거리만 읽힌다. 바꾸면 옛 열쇠가 막히고, 지우면 아무 열쇠도 통하지 않는다", async () => {
+  const user = freshUser();
+  const other = freshUser();
+  const keyRows = async (who) => (await db.pool.query("select key_hash, last_used_at from public.storage_wiki_keys where user_id = $1", [who.id])).rows;
+  const { context, page } = await device({ permissions: ["clipboard-read", "clipboard-write"] });
+  await login(page, user);
+  await add(page, { url: "https://example.com/wiki-read", title: "읽을 글", reading: true, note: "나중에 정리", tags: "ai, 메모" });
+  await add(page, { url: "https://example.com/wiki-plain", title: "그냥 즐겨찾기" });
+  await waitRows(user, (r) => r.length === 2, "두 항목이 서버에 올라감");
+
+  // 처음에는 열쇠가 없다
+  await openWikiSettings(page);
+  assert.equal(await wikiLine(page), WIKI_NONE);
+  assert.equal(await page.textContent("#wikiCreateButton"), "열쇠 만들기");
+  assert.equal(await page.isEnabled("#wikiCreateButton"), true);
+  assert.equal(await page.isVisible("#wikiClearButton"), false);
+  assert.equal(await page.isVisible("#wikiRetryButton"), false);
+  assert.equal(await page.isVisible("#wikiFresh"), false);
+  assert.deepEqual(await keyRows(user), []);
+
+  // 만들면 열쇠가 보이고, 서버에는 지문만 있다
+  await page.click("#wikiCreateButton");
+  await page.waitForSelector("#wikiFresh:not([hidden])");
+  const first = await page.textContent("#wikiKeyText");
+  assert.match(first, /^gwk_[A-Za-z0-9_-]{43}$/);
+  assert.match(await wikiLine(page), /^열쇠 있음 · 만든 때 \d{4}-\d{2}-\d{2} 오[전후] \d{1,2}:\d{2} · 아직 읽어 간 적 없음$/);
+  assert.equal(await page.textContent("#wikiCreateButton"), "새 열쇠로 바꾸기");
+  assert.equal(await page.isVisible("#wikiClearButton"), true);
+  assert.equal(await page.isVisible("#wikiStepNew"), true);
+  assert.equal(await page.isVisible("#wikiStepReplace"), false);
+  assert.equal(await page.getAttribute("#wikiSecretLink", "href"), `https://github.com/${WIKI_REPO}/settings/secrets/actions/new`);
+  assert.deepEqual(await keyRows(user), [{ key_hash: sha256Hex(first), last_used_at: null }], "서버에는 열쇠가 아니라 지문이 있다");
+  assert.equal(
+    (await db.pool.query("select count(*)::int as n from public.storage_wiki_keys where key_hash = $1 or key_hash like $2", [first, "%" + first.slice(4, 20) + "%"])).rows[0].n,
+    0,
+    "열쇠 자체는 서버에 없다",
+  );
+  await page.screenshot({ path: OUT + "wiki-key-fresh.png" });
+
+  // 복사 단추
+  await page.click('#wikiFresh [data-copy="wikiKeyText"]');
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), first);
+  assert.equal(await page.textContent('#wikiFresh [data-copy="wikiKeyText"]'), "복사했습니다");
+
+  // 그 열쇠로 읽을거리만 읽힌다 (로그인 없이)
+  const got = await readQueue(server.url, server.anonKey, first);
+  assert.equal(got.status, 200);
+  assert.deepEqual(got.body.map((row) => [row.url, row.title, row.note, row.tags]), [["https://example.com/wiki-read", "읽을 글", "나중에 정리", ["ai", "메모"]]]);
+  assert.deepEqual((await readQueue(server.url, server.anonKey, first.slice(0, -1) + (first.endsWith("A") ? "B" : "A"))).status, 403, "한 글자만 달라도 막힌다");
+
+  // 설정 창을 닫으면 열쇠는 화면과 기억에서 사라진다. 다시 열어도 볼 수 없다.
+  await closeSettings(page);
+  assert.equal(await page.evaluate((key) => document.documentElement.innerHTML.includes(key), first), false, "닫은 뒤에는 화면 어디에도 열쇠가 없다");
+  await openWikiSettings(page);
+  assert.equal(await page.isVisible("#wikiFresh"), false);
+  assert.equal(await page.textContent("#wikiKeyText"), "");
+  assert.match(await wikiLine(page), /^열쇠 있음 · 만든 때 .+ · 지식창고가 마지막으로 읽어 간 때 \d{4}-\d{2}-\d{2} 오[전후] \d{1,2}:\d{2}$/, "읽어 간 때가 보인다");
+
+  // 다른 계정의 열쇠는 그 계정의 읽을거리만 읽는다
+  const second = await device();
+  await login(second.page, other);
+  await add(second.page, { url: "https://example.com/other-read", title: "남의 읽을 글", reading: true });
+  await waitRows(other, (r) => r.length === 1, "다른 계정의 항목이 올라감");
+  await openWikiSettings(second.page);
+  assert.equal(await wikiLine(second.page), WIKI_NONE, "남의 열쇠는 보이지 않는다");
+  await second.page.click("#wikiCreateButton");
+  await second.page.waitForSelector("#wikiFresh:not([hidden])");
+  const otherKey = await second.page.textContent("#wikiKeyText");
+  assert.notEqual(otherKey, first);
+  assert.deepEqual((await readQueue(server.url, server.anonKey, otherKey)).body.map((row) => row.title), ["남의 읽을 글"]);
+  assert.deepEqual((await readQueue(server.url, server.anonKey, first)).body.map((row) => row.title), ["읽을 글"]);
+  await second.context.close();
+
+  // 바꾸기: 먼저 묻고, 취소하면 그대로다
+  await page.click("#wikiCreateButton");
+  await page.waitForSelector("#askDialog[open]");
+  assert.equal(await page.textContent("#askTitle"), "새 열쇠로 바꾸기");
+  assert.match(await page.textContent("#askMessage"), /지금 열쇠는 바로 쓸 수 없게 됩니다/);
+  await page.click("#askCancel");
+  await closed(page, "askDialog");
+  assert.equal(await page.isVisible("#wikiFresh"), false);
+  assert.equal((await keyRows(user))[0].key_hash, sha256Hex(first), "취소하면 열쇠가 그대로다");
+
+  await page.click("#wikiCreateButton");
+  await page.waitForSelector("#askDialog[open]");
+  await page.click("#askOk");
+  await closed(page, "askDialog");
+  await page.waitForSelector("#wikiFresh:not([hidden])");
+  const replaced = await page.textContent("#wikiKeyText");
+  assert.match(replaced, /^gwk_[A-Za-z0-9_-]{43}$/);
+  assert.notEqual(replaced, first);
+  assert.equal(await page.isVisible("#wikiStepNew"), false, "이미 넣어 둔 열쇠를 고치는 방법을 알려 준다");
+  assert.equal(await page.isVisible("#wikiStepReplace"), true);
+  assert.equal(await page.getAttribute("#wikiSecretLink", "href"), `https://github.com/${WIKI_REPO}/settings/secrets/actions`);
+  assert.match(await wikiLine(page), /아직 읽어 간 적 없음$/, "새 열쇠는 아직 쓰인 적이 없다");
+  assert.deepEqual(await keyRows(user), [{ key_hash: sha256Hex(replaced), last_used_at: null }]);
+  assert.equal((await readQueue(server.url, server.anonKey, first)).status, 403, "옛 열쇠는 바로 막힌다");
+  assert.deepEqual((await readQueue(server.url, server.anonKey, replaced)).body.map((row) => row.title), ["읽을 글"]);
+
+  // 지우기: 묻고, 지우면 아무 열쇠도 통하지 않는다. 다른 계정의 열쇠는 그대로다.
+  await page.click("#wikiClearButton");
+  await page.waitForSelector("#askDialog[open]");
+  assert.equal(await page.textContent("#askTitle"), "열쇠 지우기");
+  await page.click("#askOk");
+  await closed(page, "askDialog");
+  await waitWikiLine(page, /^열쇠가 없습니다/);
+  assert.equal(await wikiLine(page), WIKI_NONE);
+  assert.equal(await page.isVisible("#wikiFresh"), false, "지운 열쇠를 보여 주지 않는다");
+  assert.equal(await page.textContent("#wikiKeyText"), "");
+  assert.equal(await page.textContent("#wikiCreateButton"), "열쇠 만들기");
+  assert.equal(await page.isVisible("#wikiClearButton"), false);
+  assert.deepEqual(await keyRows(user), []);
+  assert.equal((await readQueue(server.url, server.anonKey, replaced)).status, 403);
+  assert.deepEqual((await readQueue(server.url, server.anonKey, otherKey)).body.map((row) => row.title), ["남의 읽을 글"]);
+
+  // 지운 뒤 새로 만들면 '새로 넣기' 방법을 알려 준다
+  await page.click("#wikiCreateButton");
+  await page.waitForSelector("#wikiFresh:not([hidden])");
+  assert.equal(await page.isVisible("#wikiStepNew"), true);
+  assert.equal(await page.getAttribute("#wikiSecretLink", "href"), `https://github.com/${WIKI_REPO}/settings/secrets/actions/new`);
+
+  // 로그아웃하면 열쇠가 화면에 남지 않는다
+  const last = await page.textContent("#wikiKeyText");
+  await page.click("#logoutButton");
+  await page.waitForSelector("#askDialog[open]");
+  await page.click("#askOk");
+  await page.waitForSelector("#loginView:not([hidden])");
+  assert.equal(await page.evaluate((key) => document.documentElement.innerHTML.includes(key), last), false);
+  await context.close();
+});
+
+test("지식창고 연결: 맥에 받기 설치 안내의 링크와 명령이 맞고, 좁은 화면에서도 넘치지 않는다", async () => {
+  const user = freshUser();
+  const { context, page } = await device({ permissions: ["clipboard-read", "clipboard-write"] });
+  await login(page, user);
+  await openWikiSettings(page);
+  assert.equal(await page.isVisible("#wikiMac ol"), false, "접혀 있다");
+  await page.click("#wikiMac summary");
+  const token = new URL(await page.getAttribute("#wikiTokenLink", "href"));
+  assert.equal(token.origin + token.pathname, "https://github.com/settings/personal-access-tokens/new");
+  assert.deepEqual(Object.fromEntries(token.searchParams), {
+    name: "gaegol-wiki-mac",
+    description: "개골저장소 지식창고를 맥이 받아 가는 읽기 전용 열쇠",
+    target_name: "some-owner",
+    expires_in: "none",
+    contents: "read",
+  });
+  const command = `bash -c "$(curl -fsSL ${server.url}/mac/wiki-receiver.sh)"`;
+  assert.equal(await page.textContent("#wikiMacCommand"), command);
+  await page.click('#wikiMac [data-copy="wikiMacCommand"]');
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), command);
+  // 새 창으로 열리고, 연 쪽을 건드리지 못하게 한다
+  for (const id of ["wikiTokenLink", "wikiSecretLink"]) {
+    assert.equal(await page.getAttribute("#" + id, "target"), "_blank");
+    assert.equal(await page.getAttribute("#" + id, "rel"), "noopener");
+  }
+  await page.screenshot({ path: OUT + "wiki-mac.png" });
+  await context.close();
+
+  const phone = await device({ viewport: { width: 360, height: 780 }, isMobile: true, hasTouch: true });
+  await login(phone.page, user);
+  await openWikiSettings(phone.page);
+  await phone.page.click("#wikiCreateButton");
+  await phone.page.waitForSelector("#wikiFresh:not([hidden])");
+  await phone.page.click("#wikiMac summary");
+  const fits = await phone.page.$eval(
+    "#settingsDialog",
+    (dialog) => dialog.scrollWidth <= dialog.clientWidth && document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+  );
+  assert.equal(fits, true, "좁은 휴대폰에서 옆으로 넘치지 않는다");
+  for (const selector of ["#wikiFresh", "#wikiKeyText", "#wikiMacCommand", '#wikiFresh [data-copy="wikiKeyText"]']) {
+    const box = await phone.page.locator(selector).boundingBox();
+    assert.ok(box && box.x >= 0 && box.x + box.width <= 360, `${selector} 가 화면 안에 있다: ${JSON.stringify(box)}`);
+  }
+  await phone.page.locator("#wikiSection").scrollIntoViewIfNeeded();
+  await phone.page.screenshot({ path: OUT + "wiki-phone.png" });
+  await phone.context.close();
+});
+
+test("지식창고 연결: 서버에 닿지 않으면 까닭을 알리고 열쇠를 보여 주지 않으며, '다시 확인'으로 이어진다", async () => {
+  const user = freshUser();
+  const own = await startServer({ pool: db.pool, users: [user], config: { wikiRepo: WIKI_REPO, requestTimeoutMs: 1500 } });
+  const { context, page } = await device();
+  const keyCount = async () => (await db.pool.query("select count(*)::int as n from public.storage_wiki_keys where user_id = $1", [user.id])).rows[0].n;
+  try {
+    await login(page, user, own.url);
+    await phase(page, "idle");
+
+    // 확인할 때 끊겨 있다
+    own.state.rest = "down";
+    await page.click("#settingsButton");
+    await waitWikiLine(page, /^서버에 연결하지 못했습니다/);
+    assert.equal(await page.isDisabled("#wikiCreateButton"), true, "상태를 모르면 만들지 못한다");
+    assert.equal(await page.isVisible("#wikiRetryButton"), true);
+    assert.equal(await page.isVisible("#wikiClearButton"), false);
+    own.state.rest = "ok";
+    await page.click("#wikiRetryButton");
+    await waitWikiLine(page, /^열쇠가 없습니다/);
+    assert.equal(await page.isEnabled("#wikiCreateButton"), true);
+    assert.equal(await page.isVisible("#wikiRetryButton"), false);
+
+    // 만드는 순간 끊긴다: 열쇠를 보여 주지 않는다 (서버에 적히지 않은 열쇠를 가져가면 안 된다)
+    own.state.rest = "down";
+    await page.click("#wikiCreateButton");
+    await waitWikiLine(page, /^서버에 연결하지 못했습니다/);
+    assert.equal(await page.isVisible("#wikiFresh"), false);
+    assert.equal(await page.textContent("#wikiKeyText"), "");
+    assert.equal(await keyCount(), 0);
+    own.state.rest = "ok";
+    await page.click("#wikiRetryButton");
+    await waitWikiLine(page, /^열쇠가 없습니다/);
+
+    // 서버가 답하지 않으면 정해진 시간 뒤에 알린다 (끝없이 기다리지 않는다)
+    own.state.rest = "hang";
+    await page.click("#wikiCreateButton");
+    assert.equal(await page.isDisabled("#wikiCreateButton"), true, "기다리는 동안에는 다시 누르지 못한다");
+    await waitWikiLine(page, /^서버에 연결하지 못했습니다/);
+    assert.equal(await page.isVisible("#wikiFresh"), false);
+    own.state.rest = "ok";
+    await page.click("#wikiRetryButton");
+    await waitWikiLine(page, /^열쇠가 없습니다/);
+
+    // 로그인 정보가 오래됐다는 답이면 새로 받아 이어서 한다
+    own.state.log.length = 0;
+    own.state.rest = "unauthorized-once";
+    await page.click("#wikiCreateButton");
+    await page.waitForSelector("#wikiFresh:not([hidden])");
+    assert.ok(own.state.log.some((line) => line.includes("grant_type=refresh_token")));
+    assert.equal(await keyCount(), 1);
+    assert.equal((await readQueue(own.url, own.anonKey, await page.textContent("#wikiKeyText"))).status, 200);
+
+    // 지우다가 끊기면 열쇠는 그대로 있고, 다시 확인하면 '있음'으로 돌아온다
+    own.state.rest = "down";
+    await page.click("#wikiClearButton");
+    await page.waitForSelector("#askDialog[open]");
+    await page.click("#askOk");
+    await closed(page, "askDialog");
+    await waitWikiLine(page, /^서버에 연결하지 못했습니다/);
+    assert.equal(await page.isVisible("#wikiFresh"), false, "문제가 생기면 열쇠를 화면에 남기지 않는다");
+    assert.equal(await keyCount(), 1);
+    own.state.rest = "ok";
+    await page.click("#wikiRetryButton");
+    await waitWikiLine(page, /^열쇠 있음/);
+    assert.equal(await page.isVisible("#wikiClearButton"), true);
+
+    // 바꾸는 요청을 보내 놓고 답이 오기 전에 창을 닫으면, 늦게 온 답의 열쇠를 닫힌 창에 넣어 두지 않는다
+    const hashNow = async () => (await db.pool.query("select key_hash from public.storage_wiki_keys where user_id = $1", [user.id])).rows[0].key_hash;
+    const before = await hashNow();
+    own.state.delayMs = 600;
+    await page.click("#wikiCreateButton");
+    await page.waitForSelector("#askDialog[open]");
+    await page.click("#askOk");
+    await closed(page, "askDialog");
+    await closeSettings(page);
+    const until = Date.now() + 15000;
+    while ((await hashNow()) === before && Date.now() < until) await page.waitForTimeout(100);
+    assert.notEqual(await hashNow(), before, "요청은 서버에 닿아 열쇠가 바뀌었다");
+    await page.waitForTimeout(500);
+    assert.equal(await page.evaluate(() => /gwk_[A-Za-z0-9_-]{43}/.test(document.documentElement.innerHTML)), false);
+    own.state.delayMs = 0;
+    await openWikiSettings(page);
+    assert.match(await wikiLine(page), /^열쇠 있음 · 만든 때 .+ · 아직 읽어 간 적 없음$/);
+    assert.equal(await page.isVisible("#wikiFresh"), false, "보지 못한 열쇠는 새로 바꿔 받으면 된다");
+  } finally {
+    await context.close();
+    await own.close();
+  }
+});
+
+test("지식창고 연결: 준비 SQL 이 옛것이면 한 번 더 실행하라고 알리고, 실행한 뒤에는 열쇠를 만들 수 있다", async () => {
+  const user = freshUser();
+  const old = await createTestDatabase({ withSchema: "v1" });
+  await old.addUser(user.id, user.email);
+  const own = await startServer({ pool: old.pool, users: [user], config: { wikiRepo: WIKI_REPO } });
+  const { context, page } = await device();
+  try {
+    await login(page, user, own.url);
+    await phase(page, "idle");
+    await add(page, { url: "https://example.com/old-reading", title: "옛 서버의 읽을 글", reading: true });
+    await page.click("#settingsButton");
+    await waitWikiLine(page, /^데이터베이스 준비를 한 번 더 해야 합니다/);
+    assert.equal(await page.isDisabled("#wikiCreateButton"), true);
+    assert.equal(await page.isVisible("#wikiRetryButton"), true);
+    assert.equal(await page.isVisible("#wikiFresh"), false);
+    await page.screenshot({ path: OUT + "wiki-setup.png" });
+
+    await old.applySchema();
+    await page.click("#wikiRetryButton");
+    await waitWikiLine(page, /^열쇠가 없습니다/);
+    await page.click("#wikiCreateButton");
+    await page.waitForSelector("#wikiFresh:not([hidden])");
+    const key = await page.textContent("#wikiKeyText");
+    const until = Date.now() + 15000;
+    let got = await readQueue(own.url, own.anonKey, key);
+    while (got.body.length === 0 && Date.now() < until) {
+      await page.waitForTimeout(150);
+      got = await readQueue(own.url, own.anonKey, key);
+    }
+    assert.deepEqual(got.body.map((row) => row.title), ["옛 서버의 읽을 글"]);
+  } finally {
+    await context.close();
+    await own.close();
+    await old.drop();
+  }
+});
+
+test("지식창고 연결: 다른 창에서 다른 계정으로 바꿔 둔 동안에는 그 계정의 열쇠를 건드리지 않는다", async () => {
+  const user = freshUser();
+  const other = freshUser();
+  const { context, page } = await device();
+  await login(page, user);
+  await phase(page, "idle");
+  await openWikiSettings(page);
+  assert.equal(await wikiLine(page), WIKI_NONE);
+
+  // 같은 브라우저의 다른 창에서 다른 계정으로 로그인한다. 이 창은 아직 그 사실을 모른다고 치고 바로 누른다.
+  const login2 = await context.request.post(server.url + "/auth/v1/token?grant_type=password", {
+    headers: { apikey: server.anonKey },
+    data: { email: other.email, password: other.password },
+  });
+  const session = await login2.json();
+  await deviceValue(page, AUTH_KEY, JSON.stringify(session));
+  await page.click("#wikiCreateButton");
+  await page.waitForFunction(
+    () => document.querySelector("#loginView:not([hidden])") || /로그인 정보를 확인하지 못했습니다|열쇠 있음/.test(document.querySelector("#wikiLine").textContent) || !document.querySelector("#settingsDialog").open,
+    null,
+    { timeout: 15000 },
+  );
+  const keys = (await db.pool.query("select user_id from public.storage_wiki_keys where user_id = any($1)", [[user.id, other.id]])).rows;
+  assert.deepEqual(keys.filter((row) => row.user_id === other.id), [], "다른 계정의 열쇠가 만들어지지 않았다");
+  assert.equal(await page.isVisible("#wikiFresh"), false);
+  await context.close();
 });
 
 test("저장 창 모양: 휴대폰에서는 화면을 가득 채우고, 제목과 주소가 길어도 '저장'이 화면 안에 있다", async () => {

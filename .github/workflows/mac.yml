@@ -1,0 +1,50 @@
+name: 맥 받기 시험
+
+# 맥용 받기 프로그램(mac/wiki-receiver.sh)을 리눅스와 맥에서 실제로 돌려 본다.
+# 맥에서만 확인할 수 있는 것(키체인, 볼트 찾기, plutil, launchd)은 맥 쪽 작업에서만 돈다.
+
+on:
+  push:
+    paths:
+      - "mac/**"
+      - "tests/mac/**"
+      - ".github/workflows/mac.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: 리눅스에서 시험
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 시험 돌리기
+        run: npm run test:mac
+
+  mac:
+    name: 맥에서 시험
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 맥과 기본 도구의 판 보기
+        run: |
+          sw_vers
+          /bin/bash --version | head -n 1
+          curl --version | head -n 1
+          tar --version | head -n 1
+      - name: 시험 돌리기
+        run: npm run test:mac

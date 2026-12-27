@@ -85,8 +85,19 @@ test("SQL 을 여러 번 실행해도 같은 결과가 나온다", async () => {
   const { rows } = await pull(ALICE);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].title, "다시 실행해도 남아 있어야 하는 글");
-  const policies = await db.pool.query("select count(*)::int as n from pg_policies where tablename = 'storage_items'");
-  assert.equal(policies.rows[0].n, 3, "읽기, 넣기, 고치기");
+  const policies = await db.pool.query(
+    "select policyname, roles::text[] as roles, cmd from pg_policies where tablename = 'storage_items' order by policyname",
+  );
+  assert.deepEqual(
+    policies.rows.map((p) => p.policyname),
+    ["storage_items_insert_own", "storage_items_select_own", "storage_items_update_own", "storage_items_wiki_read"],
+    "읽기, 넣기, 고치기 + 지식창고가 읽어 가는 함수를 위한 읽기 규칙",
+  );
+  // 지식창고용 규칙은 표를 만든 쪽에만 열려 있고 읽기만 된다 (앱 사용자와 방문자에게는 해당하지 않는다)
+  const wiki = policies.rows.find((p) => p.policyname === "storage_items_wiki_read");
+  const owner = (await db.pool.query("select current_user as name")).rows[0].name;
+  assert.deepEqual(wiki.roles, [owner]);
+  assert.equal(wiki.cmd, "SELECT");
 });
 
 test("로그인하지 않으면 읽지도 쓰지도 못한다", async () => {

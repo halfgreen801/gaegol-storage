@@ -3,7 +3,7 @@
 // 그래서 새 판을 올린 뒤 따로 손대지 않아도 다음에 열 때 새 판이 적용된다.
 
 const CACHE_PREFIX = "gaegol-storage-shell-";
-const CACHE_NAME = CACHE_PREFIX + "v4";
+const CACHE_NAME = CACHE_PREFIX + "v5";
 const SHELL_FILES = [
   "./",
   "./index.html",
@@ -32,6 +32,7 @@ const SHELL_FILES = [
   "./js/core/store.js",
   "./js/core/sync.js",
   "./js/core/urls.js",
+  "./js/core/wiki-key.js",
 ];
 const NETWORK_WAIT = 4000;
 

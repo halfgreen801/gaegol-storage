@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createFolderRemote, createRemote, toRemoteError } from "../../js/core/remote-supabase.js";
+import { createFolderRemote, createRemote, createWikiRemote, toRemoteError } from "../../js/core/remote-supabase.js";
 import { RemoteError } from "../../js/core/sync.js";
 import { fakeFetch, jsonResponse, loadSupabase, neverAnswers } from "../support/load-supabase.js";
 
@@ -158,4 +158,64 @@ test("끊긴 요청의 오류 번호가 '내용 문제'로 잘못 읽히지 않�
   // 시간 초과(TimeoutError)의 옛 오류 번호는 23 이다. 23 으로 시작하는 서버 오류(내용 거절)와 섞이면 안 된다.
   const error = toRemoteError({ message: "TimeoutError: signal timed out", code: "23" }, 0);
   assert.equal(error.kind, "network");
+});
+
+// ---------------------------------------------------------------- 지식창고 연결 열쇠
+
+function setupWiki(respond, options = {}) {
+  const net = fakeFetch(respond);
+  const client = supabase.createClient("https://project.example.test", "ANON", {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    global: { fetch: net.fetch },
+  });
+  return { calls: net.calls, wiki: createWikiRemote(client, options) };
+}
+
+test("열쇠 정보: 서버의 함수를 부르고, 있으면 그 줄을, 없으면 null 을 돌려준다", async () => {
+  const info = { created_at: "2026-12-27T12:03:00+00:00", last_used_at: null };
+  const has = setupWiki(() => jsonResponse(200, [info]));
+  assert.deepEqual(await has.wiki.info(), info);
+  assert.equal(has.calls.length, 1);
+  assert.equal(has.calls[0].method, "POST");
+  assert.equal(has.calls[0].path, "/rest/v1/rpc/storage_wiki_key_info");
+  assert.ok(!has.calls[0].body || Object.keys(has.calls[0].body).length === 0, "보내는 값이 없다");
+
+  const none = setupWiki(() => jsonResponse(200, []));
+  assert.equal(await none.wiki.info(), null);
+});
+
+test("열쇠 적기와 지우기: 서버에는 지문만 보낸다", async () => {
+  const hash = "ab".repeat(32);
+  const set = setupWiki(() => jsonResponse(200, "2026-12-27T12:03:00+00:00"));
+  assert.equal(await set.wiki.set(hash), "2026-12-27T12:03:00+00:00");
+  assert.equal(set.calls[0].method, "POST");
+  assert.equal(set.calls[0].path, "/rest/v1/rpc/storage_wiki_key_set");
+  assert.deepEqual(set.calls[0].body, { new_hash: hash });
+
+  const clear = setupWiki(() => jsonResponse(200, true));
+  assert.equal(await clear.wiki.clear(), true);
+  assert.equal(clear.calls[0].path, "/rest/v1/rpc/storage_wiki_key_clear");
+  const nothing = setupWiki(() => jsonResponse(200, false));
+  assert.equal(await nothing.wiki.clear(), false, "지울 것이 없었으면 거짓 (빈 목록으로 바꾸지 않는다)");
+});
+
+test("열쇠 창구도 거절을 종류별로 나누고, 답이 없으면 끊는다", async () => {
+  const cases = [
+    [404, { code: "PGRST202", message: "Could not find the function public.storage_wiki_key_info without parameters in the schema cache" }, "setup"],
+    [401, { code: "PGRST303", message: "JWT expired" }, "auth"],
+    [409, { code: "23505", message: "duplicate key value violates unique constraint" }, "data"],
+    [503, { code: "", message: "upstream" }, "server"],
+  ];
+  for (const [status, body, kind] of cases) {
+    const { wiki } = setupWiki(() => jsonResponse(status, body));
+    await assert.rejects(wiki.info(), (error) => error instanceof RemoteError && error.kind === kind && error.status === status, `${status}`);
+  }
+  const down = setupWiki(() => Promise.reject(new TypeError("Failed to fetch")));
+  await assert.rejects(down.wiki.set("0".repeat(64)), (error) => error instanceof RemoteError && error.kind === "network");
+  assert.equal(down.calls.length, 1, "다시 해 보지 않는다");
+
+  const slow = setupWiki(neverAnswers, { timeoutMs: 80 });
+  const started = Date.now();
+  await assert.rejects(slow.wiki.info(), (error) => error instanceof RemoteError && error.kind === "network");
+  assert.ok(Date.now() - started < 1500);
 });

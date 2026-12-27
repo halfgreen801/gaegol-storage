@@ -25,14 +25,15 @@ import { planImport } from "./core/importer.js";
 import { guessDevice, readIncoming, saveButtonCode, shortcutPrefix } from "./core/incoming.js";
 import { createDeviceKv } from "./core/device-kv.js";
 import { cleanFolder, cleanNote, cleanTags, cleanTitle, createItem, LIMITS, TRASH_DAYS } from "./core/model.js";
-import { createFolderRemote, createRemote } from "./core/remote-supabase.js";
+import { createFolderRemote, createRemote, createWikiRemote } from "./core/remote-supabase.js";
 import { openStore } from "./core/store.js";
 import { RemoteError } from "./core/sync.js";
 import { displayHost, displayUrl, parseUserUrl, urlKey } from "./core/urls.js";
+import { newWikiKey, wikiKeyHash, wikiStatusText } from "./core/wiki-key.js";
 import { createSyncController } from "./sync-controller.js";
 import { $, clear, h, hueOf, icon, relativeDay, relativeTime } from "./ui/dom.js";
 
-const VERSION = "0.3.0";
+const VERSION = "0.4.0";
 const THEME_KEY = "gaegol-storage:theme";
 const LAST_USER_KEY = "gaegol-storage:last-user";
 const INCOMING_KEY = "gaegol-storage:incoming";
@@ -59,6 +60,8 @@ for (const id of [
   "exportHtmlButton", "exportJsonButton", "installSection", "installButton", "settingsAccount", "logoutButton",
   "saveGuideButton", "saveGuideDialog", "saveGuideDesktop", "saveGuideIos", "saveGuideAndroid", "saveLink", "saveLinkHint", "saveCode",
   "shortcutAddress",
+  "wikiSection", "wikiLine", "wikiFresh", "wikiKeyText", "wikiSecretLink", "wikiStepNew", "wikiStepReplace",
+  "wikiCreateButton", "wikiClearButton", "wikiRetryButton", "wikiMac", "wikiTokenLink", "wikiMacCommand",
   "settingsVersion", "importDialog", "importForm", "importSummary", "importPrefix", "importPrefixField", "importConfirm",
   "foldersDialog", "foldersSetup", "foldersNotice", "foldersNew", "foldersResetOrder", "foldersHint", "foldersTree", "foldersEmpty",
   "foldersActions", "foldersPicked",
@@ -791,6 +794,7 @@ function enterApp(user) {
       writeLastUser(user);
       const remote = createRemote(client, { userId: user.id, timeoutMs: config.requestTimeoutMs });
       const folderRemote = createFolderRemote(client, { userId: user.id, timeoutMs: config.requestTimeoutMs });
+      const wikiRemote = createWikiRemote(client, { timeoutMs: config.requestTimeoutMs });
       const items = new Map();
       for (const item of await store.all()) items.set(item.id, item);
       const folders = new Map();
@@ -851,7 +855,7 @@ function enterApp(user) {
         ],
       });
       // firstSync: 앱을 열 때 시작한 첫 맞추기 (끝나면 풀리는 약속). 저장 창이 서버의 목록을 받아 왔는지 볼 때 쓴다 (firstPull).
-      app = { user, store, remote, folderRemote, items, folders, channel, sync, firstSync: null };
+      app = { user, store, remote, folderRemote, wikiRemote, items, folders, channel, sync, firstSync: null };
       if (channel) {
         channel.onmessage = async (event) => {
           if (!app || app.channel !== channel) return;
@@ -890,6 +894,7 @@ async function leaveApp() {
   old.sync.stop();
   old.channel?.close();
   old.store.close();
+  forgetWiki();
   for (const dialog of [
     els.askDialog,
     els.folderDeleteDialog,
@@ -2308,6 +2313,178 @@ function openSettings() {
   els.installSection.hidden = !installPrompt;
   els.settingsDialog.showModal();
   renderSettingsSync();
+  openWiki();
+}
+
+// ---------------------------------------------------------------- 지식창고 연결 (설정 창)
+
+/**
+ * 설정 창의 '지식창고 연결' 상태.
+ * phase: 'loading'(확인하는 중) | 'none'(열쇠 없음) | 'has'(열쇠 있음) | 'problem'(확인하지 못함)
+ * info: 열쇠 정보 { created_at, last_used_at }
+ * fresh: 방금 만든 열쇠. 설정 창이 열려 있는 동안만 들고 있고, 닫으면 버린다 (서버에는 지문만 있어 다시 볼 수 없다).
+ * replaced: 방금 만든 열쇠가 예전 열쇠를 바꾼 것인가 (GitHub 에서 '새로 넣기'가 아니라 '고치기'를 해야 한다)
+ * busy: 서버에 요청하는 중
+ * message: 'problem' 일 때 보일 글
+ */
+const blankWiki = () => ({ phase: "loading", info: null, fresh: "", replaced: false, busy: false, message: "" });
+let wiki = blankWiki();
+/** 요청의 차례. 늦게 온 답이 그 뒤의 상태를 덮지 않게 한다 (창을 닫았다 열었거나, 계정이 바뀐 경우). */
+let wikiTurn = 0;
+
+const WIKI_PROBLEM = {
+  setup: "데이터베이스 준비를 한 번 더 해야 합니다. 새 SQL 을 실행한 뒤 '다시 확인'을 눌러 주세요.",
+  network: "서버에 연결하지 못했습니다. 연결을 확인한 뒤 '다시 확인'을 눌러 주세요.",
+  auth: "로그인 정보를 확인하지 못했습니다. 설정 창을 닫고 다시 로그인한 뒤 해 주세요.",
+};
+const wikiProblemText = (error) => WIKI_PROBLEM[error?.kind] || `확인하지 못했습니다. ${error?.message || ""}`.trim();
+
+/**
+ * 열쇠를 다루는 서버의 함수를 부른다.
+ * - 다른 창에서 다른 계정으로 바꿔 둔 상태라면 부르지 않는다 (서버는 로그인 정보의 주인을 따르므로, 그 계정의 열쇠가 바뀐다).
+ * - 로그인 정보가 오래됐다는 답이면 한 번 새로 받아 다시 부른다.
+ */
+async function wikiCall(owner, run) {
+  const { session } = await loadSession();
+  if (session && session.user?.id !== owner.user.id) throw new RemoteError("auth", "다른 계정으로 로그인되어 있습니다");
+  try {
+    return await run(owner.wikiRemote);
+  } catch (error) {
+    if (error?.kind !== "auth") throw error;
+    const { data, error: failed } = await client.auth.refreshSession().catch((thrown) => ({ data: null, error: thrown }));
+    if (failed || !data?.session || data.session.user?.id !== owner.user.id) throw error;
+    return run(owner.wikiRemote);
+  }
+}
+
+function renderWiki() {
+  const { phase, busy } = wiki;
+  els.wikiLine.textContent =
+    phase === "loading" ? "확인하는 중…" : phase === "problem" ? wiki.message : wikiStatusText(phase === "has" ? wiki.info : null);
+  els.wikiFresh.hidden = !wiki.fresh;
+  els.wikiKeyText.textContent = wiki.fresh;
+  els.wikiStepNew.hidden = wiki.replaced;
+  els.wikiStepReplace.hidden = !wiki.replaced;
+  const known = phase === "none" || phase === "has";
+  els.wikiCreateButton.textContent = phase === "has" ? "새 열쇠로 바꾸기" : "열쇠 만들기";
+  els.wikiCreateButton.disabled = !known || busy;
+  els.wikiClearButton.hidden = phase !== "has";
+  els.wikiClearButton.disabled = busy;
+  els.wikiRetryButton.hidden = phase !== "problem";
+  els.wikiRetryButton.disabled = busy;
+
+  // 지식창고 저장소의 이름은 config.js 에 있다 ("주인/이름"). 모양이 다르면 링크를 걸지 않는다.
+  const repo = /^[\w.-]+\/[\w.-]+$/.test(String(config.wikiRepo || "")) ? config.wikiRepo : "";
+  const secrets = repo ? `https://github.com/${repo}/settings/secrets/actions` : "";
+  setLink(els.wikiSecretLink, secrets && (wiki.replaced ? secrets : `${secrets}/new`));
+  // 읽기 전용 열쇠를 만드는 화면을 미리 채워서 연다: 내용 읽기(contents=read)만, 만료 없음
+  setLink(
+    els.wikiTokenLink,
+    repo &&
+      `https://github.com/settings/personal-access-tokens/new?${new URLSearchParams({
+        name: "gaegol-wiki-mac",
+        description: "개골저장소 지식창고를 맥이 받아 가는 읽기 전용 열쇠",
+        target_name: repo.split("/")[0],
+        expires_in: "none",
+        contents: "read",
+      })}`,
+  );
+  els.wikiMacCommand.textContent = `bash -c "$(curl -fsSL ${new URL("./mac/wiki-receiver.sh", location.href).href})"`;
+}
+
+/** 링크의 주소를 정한다. 주소가 없으면 눌러도 아무 데도 가지 않는 글자로 둔다. */
+function setLink(link, href) {
+  if (href) link.href = href;
+  else link.removeAttribute("href");
+}
+
+/** 서버에 열쇠 정보를 묻는다 */
+async function loadWiki() {
+  if (!app) return;
+  const owner = app;
+  const turn = ++wikiTurn;
+  wiki = { ...wiki, phase: "loading", busy: true, message: "" };
+  renderWiki();
+  let next;
+  try {
+    const info = await wikiCall(owner, (remote) => remote.info());
+    next = { phase: info ? "has" : "none", info };
+  } catch (error) {
+    next = { phase: "problem", info: null, message: wikiProblemText(error) };
+  }
+  if (owner !== app || turn !== wikiTurn) return;
+  wiki = { ...wiki, ...next, busy: false };
+  renderWiki();
+}
+
+function openWiki() {
+  wiki = blankWiki();
+  renderWiki();
+  loadWiki();
+}
+
+/** 열쇠를 화면과 기억에서 지운다 (설정 창을 닫을 때, 로그아웃할 때) */
+function forgetWiki() {
+  wikiTurn += 1;
+  wiki = blankWiki();
+  els.wikiKeyText.textContent = "";
+  els.wikiFresh.hidden = true;
+}
+
+/** 열쇠를 만들거나(없을 때) 새것으로 바꾼다(있을 때). 열쇠는 이 기기에서 만들고 서버에는 지문만 보낸다. */
+async function onWikiCreate() {
+  if (!app || wiki.busy || (wiki.phase !== "none" && wiki.phase !== "has")) return;
+  const owner = app;
+  const replacing = wiki.phase === "has";
+  if (replacing) {
+    const ok = await ask({
+      title: "새 열쇠로 바꾸기",
+      message: "지금 열쇠는 바로 쓸 수 없게 됩니다.\nGitHub 에 넣어 둔 열쇠(WIKI_KEY)도 새 열쇠로 바꿔야 지식창고가 다시 읽어 갑니다.",
+      okText: "바꾸기",
+      danger: true,
+    });
+    if (!ok || owner !== app || !els.settingsDialog.open) return;
+  }
+  const turn = ++wikiTurn;
+  wiki = { ...wiki, busy: true };
+  renderWiki();
+  let next;
+  try {
+    const key = newWikiKey();
+    const hash = await wikiKeyHash(key);
+    const made = await wikiCall(owner, (remote) => remote.set(hash));
+    next = { phase: "has", info: { created_at: made, last_used_at: null }, fresh: key, replaced: replacing, message: "" };
+  } catch (error) {
+    next = { phase: "problem", message: wikiProblemText(error), fresh: "" };
+  }
+  if (owner !== app || turn !== wikiTurn) return;
+  wiki = { ...wiki, ...next, busy: false };
+  renderWiki();
+}
+
+async function onWikiClear() {
+  if (!app || wiki.busy || wiki.phase !== "has") return;
+  const owner = app;
+  const ok = await ask({
+    title: "열쇠 지우기",
+    message: "지우면 지식창고가 읽을거리를 가져가지 못합니다.\n다시 연결하려면 열쇠를 새로 만들어 GitHub 에 넣어야 합니다.",
+    okText: "지우기",
+    danger: true,
+  });
+  if (!ok || owner !== app || !els.settingsDialog.open) return;
+  const turn = ++wikiTurn;
+  wiki = { ...wiki, busy: true };
+  renderWiki();
+  let next;
+  try {
+    await wikiCall(owner, (remote) => remote.clear());
+    next = { phase: "none", info: null, fresh: "", replaced: false, message: "" };
+  } catch (error) {
+    next = { phase: "problem", message: wikiProblemText(error), fresh: "" };
+  }
+  if (owner !== app || turn !== wikiTurn) return;
+  wiki = { ...wiki, ...next, busy: false };
+  renderWiki();
 }
 
 // ---------------------------------------------------------------- 저장 단추 달기 (안내)
@@ -2594,9 +2771,14 @@ function bindEvents() {
     event.preventDefault();
     els.saveLinkHint.hidden = false;
   });
-  for (const button of els.saveGuideDialog.querySelectorAll("[data-copy]")) {
+  for (const button of [...els.saveGuideDialog.querySelectorAll("[data-copy]"), ...els.wikiSection.querySelectorAll("[data-copy]")]) {
     button.addEventListener("click", () => onGuideCopy(button));
   }
+  els.wikiCreateButton.addEventListener("click", onWikiCreate);
+  els.wikiClearButton.addEventListener("click", onWikiClear);
+  els.wikiRetryButton.addEventListener("click", loadWiki);
+  // 설정 창을 닫으면 방금 만든 열쇠를 화면과 기억에서 지운다
+  els.settingsDialog.addEventListener("close", forgetWiki);
   els.syncNowButton.addEventListener("click", () => app?.sync.request());
   els.retryFailedButton.addEventListener("click", () => app?.sync.request({ includeFailed: true }));
   els.fullSyncButton.addEventListener("click", async () => {

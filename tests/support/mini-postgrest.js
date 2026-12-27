@@ -25,8 +25,27 @@ const TABLES = {
   },
 };
 
+/**
+ * 앱과 지식창고가 부르는 함수들: 받는 값의 이름과 종류, 꼭 주어야 하는 값, 여러 줄을 돌려주는지.
+ * 진짜 통로처럼, 여기 없는 함수나 모르는 이름의 값은 "그런 함수 없음"(PGRST202)으로 거절한다.
+ */
+const FUNCTIONS = {
+  storage_wiki_key_info: { args: {}, required: [], rows: true },
+  storage_wiki_key_set: { args: { new_hash: "text" }, required: ["new_hash"], rows: false },
+  storage_wiki_key_clear: { args: {}, required: [], rows: false },
+  storage_reading_queue: { args: { wiki_key: "text", after_rev: "bigint", max_rows: "integer" }, required: ["wiki_key"], rows: true },
+};
+
 function fail(status, code, message, extra = {}) {
   return { status, body: { code, message, details: null, hint: null, ...extra } };
+}
+
+function missingFunction(name, given) {
+  const shown = given.length ? "(" + given.join(", ") + ")" : " without parameters";
+  const searched = given.length ? "parameters " + given.join(", ") : "no parameters";
+  return fail(404, "PGRST202", "Could not find the function public." + name + shown + " in the schema cache", {
+    details: "Searched for the function public." + name + " with " + searched + ", but no matches were found in the schema cache.",
+  });
 }
 
 const missingTable = (name) => fail(404, "PGRST205", `Could not find the table 'public.${name}' in the schema cache`);
@@ -53,10 +72,44 @@ function pgError(error, role, table) {
   // 표가 없는 데이터베이스 (SQL 을 아직 실행하지 않았거나, 옛 SQL 만 실행한 상태)
   if (code === "42P01") return missingTable(table);
   if (code === "42501") return { status: role === "authenticated" ? 403 : 401, body };
+  // 함수가 "자격 없음"으로 거절한 경우 (예: 맞지 않는 지식창고 열쇠)
+  if (code.startsWith("28")) return { status: 403, body };
   if (code === "23505" || code === "23503") return { status: 409, body };
   if (code.startsWith("22") || code.startsWith("23")) return { status: 400, body };
   if (code === "42703") return { status: 400, body };
   return { status: 500, body };
+}
+
+/**
+ * 함수 호출 하나를 처리한다: POST /rpc/<함수 이름>, 본문은 { 값 이름: 값 }.
+ * 여러 줄을 돌려주는 함수는 줄의 목록으로, 값 하나를 돌려주는 함수는 그 값 그대로 답한다.
+ */
+async function handleRpc(pool, request) {
+  const { method, path, claims } = request;
+  const role = claims?.role === "authenticated" ? "authenticated" : "anon";
+  const name = path.slice("/rpc/".length);
+  const body = request.body ?? {};
+  const given = body && typeof body === "object" && !Array.isArray(body) ? Object.keys(body) : [];
+  try {
+    if (method !== "POST") throw fail(405, "PGRST117", `Unsupported HTTP method: ${method}`);
+    if (typeof body !== "object" || Array.isArray(body)) throw fail(400, "PGRST102", "Empty or invalid json");
+    const known = Object.hasOwn(FUNCTIONS, name) ? FUNCTIONS[name] : null;
+    if (!known || given.some((key) => !Object.hasOwn(known.args, key)) || known.required.some((key) => !given.includes(key))) {
+      throw missingFunction(name, given);
+    }
+    const values = given.map((key) => body[key]);
+    const list = given.map((key, index) => `"${key}" => $${index + 1}::${known.args[key]}`).join(", ");
+    const sql = known.rows
+      ? `select coalesce(json_agg(t), '[]'::json)::text as body from public.${name}(${list}) t`
+      : `select coalesce(to_json(public.${name}(${list})), 'null'::json)::text as body`;
+    const result = await asRole(pool, claims, (client) => client.query(sql, values));
+    return { status: 200, text: result.rows[0].body };
+  } catch (error) {
+    if (error && error.status && error.body) return error;
+    // 함수가 없는 데이터베이스 (SQL 을 아직 실행하지 않았거나, 옛 SQL 만 실행한 상태)
+    if (String(error.code) === "42883") return missingFunction(name, given);
+    return pgError(error, role, name);
+  }
 }
 
 /**
@@ -66,6 +119,7 @@ function pgError(error, role, table) {
  */
 export async function handleRest(pool, request) {
   const { method, path, params, claims } = request;
+  if (path.startsWith("/rpc/")) return handleRpc(pool, request);
   const prefer = String(request.prefer || "");
   const role = claims?.role === "authenticated" ? "authenticated" : "anon";
   const table = path.slice(1);

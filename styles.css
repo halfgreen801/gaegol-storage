@@ -1738,6 +1738,61 @@ html[data-mode="save"] #editorDialog::backdrop {
   font-size: 14px;
 }
 
+/* ---------- 지식창고 연결 (설정 창) ---------- */
+
+.wiki-fresh {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  font-size: 15px;
+}
+
+.wiki-fresh ol,
+.settings-more ol {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding-left: 22px;
+  font-size: 15px;
+}
+
+.wiki-fresh li code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+}
+
+.settings-more {
+  display: grid;
+  gap: 8px;
+}
+
+.settings-more > summary {
+  width: fit-content;
+  color: var(--muted);
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.settings-more[open] > summary {
+  margin-bottom: 8px;
+}
+
+.settings-more li small {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.settings-more .guide-copy code {
+  max-height: 6.4em;
+}
+
 .diagnosis {
   display: grid;
   gap: 8px;

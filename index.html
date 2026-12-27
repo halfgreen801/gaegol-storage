@@ -246,6 +246,43 @@
           </div>
         </section>
 
+        <section id="wikiSection">
+          <h3>지식창고 연결</h3>
+          <p class="settings-detail">'읽을거리'로 표시한 글을 지식창고가 매일 아침 읽어 가려면 열쇠가 필요합니다. 이 열쇠로는 읽을거리 목록을 읽기만 하고, 고치거나 지울 수 없습니다.</p>
+          <p id="wikiLine" class="settings-line" role="status"></p>
+          <div id="wikiFresh" class="wiki-fresh" hidden>
+            <p><strong>새 열쇠입니다. 설정 창을 닫으면 다시 볼 수 없습니다.</strong></p>
+            <div class="guide-copy">
+              <code id="wikiKeyText"></code>
+              <button class="btn" type="button" data-copy="wikiKeyText">열쇠 복사</button>
+            </div>
+            <ol>
+              <li>'열쇠 복사'를 누릅니다.</li>
+              <li><a id="wikiSecretLink" target="_blank" rel="noopener">GitHub 의 붙여 넣을 곳</a>을 엽니다.</li>
+              <li id="wikiStepNew">Name 칸에 <code>WIKI_KEY</code> 를 적고, Secret 칸에 열쇠를 붙여 넣은 뒤 Add secret 을 누릅니다.</li>
+              <li id="wikiStepReplace" hidden>목록의 <code>WIKI_KEY</code> 줄에서 연필 모양 단추를 누르고, 새 열쇠를 붙여 넣은 뒤 Update secret 을 누릅니다.</li>
+            </ol>
+          </div>
+          <div class="button-row">
+            <button id="wikiCreateButton" class="btn" type="button" disabled>열쇠 만들기</button>
+            <button id="wikiClearButton" class="btn quiet danger" type="button" hidden>열쇠 지우기</button>
+            <button id="wikiRetryButton" class="btn quiet" type="button" hidden>다시 확인</button>
+          </div>
+          <details id="wikiMac" class="settings-more">
+            <summary>맥에 받기 설치하기</summary>
+            <p class="settings-detail">정리된 지식창고를 맥이 10분마다 받아 옵시디언 보관함의 '지식창고' 폴더에 넣습니다. 늘 켜 두는 맥 한 대에서 한 번만 합니다.</p>
+            <ol>
+              <li><a id="wikiTokenLink" target="_blank" rel="noopener">GitHub 에서 읽기 전용 열쇠 만들기</a>를 엽니다.
+                <small>Repository access 에서 'Only select repositories'를 고르고 gaegol-wiki 를 선택합니다. 맨 아래 Generate token 을 누르고, 나온 글자(github_pat_ 로 시작)를 복사합니다.</small>
+              </li>
+              <li>맥의 '터미널' 앱을 열고, 아래 명령을 붙여 넣은 뒤 Enter 를 누릅니다. 물어보면 1번에서 복사한 글자를 붙여 넣습니다.
+                <span class="guide-copy"><code id="wikiMacCommand"></code><button class="btn quiet" type="button" data-copy="wikiMacCommand">명령 복사</button></span>
+              </li>
+              <li>옵시디언의 Remotely Save 설정에서 'Schedule For Auto Run'을 'every 10 minutes'로, 'Run Once On Start Up Automatically'를 'sync once after 10 seconds of start up'으로 맞추고, 옵시디언을 켜 둡니다.</li>
+            </ol>
+          </details>
+        </section>
+
         <section>
           <h3>가져오기</h3>
           <p class="settings-detail">브라우저에서 내보낸 즐겨찾기 파일(HTML)이나 개골저장소 백업 파일(JSON)을 고릅니다. 이미 있는 주소는 다시 넣지 않습니다.</p>

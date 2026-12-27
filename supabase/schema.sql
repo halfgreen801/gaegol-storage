@@ -1,9 +1,10 @@
--- 개골저장소: 보관함 항목과 폴더 목록을 담는 표
+-- 개골저장소: 보관함 항목과 폴더 목록을 담는 표, 지식창고 연결
 --
 -- 쓰는 법: Supabase 대시보드 > SQL Editor 에 이 파일 전체를 붙여 넣고 Run 을 누릅니다.
--- - 표 두 개(storage_items, storage_folders)만 만듭니다. 개골튜브의 표와 데이터는 건드리지 않습니다.
+-- - 표 세 개(storage_items, storage_folders, storage_wiki_keys)와 그 표를 다루는 함수만 만듭니다.
+--   개골튜브의 표와 데이터는 건드리지 않습니다.
 -- - 여러 번 실행해도 결과가 같습니다. 이미 있는 것은 그대로 두고, 저장된 항목도 그대로입니다.
---   (예전에 한 번 실행했더라도, 폴더 목록 표가 새로 생기도록 한 번 더 실행해야 합니다.)
+--   (예전에 실행했더라도, 지식창고 연결이 새로 생기도록 한 번 더 실행해야 합니다.)
 -- - 끝나면 결과 칸에 '준비 완료'가 나옵니다.
 
 -- 기기들이 "어디까지 받았는지"를 세는 번호표 (두 표가 함께 쓴다)
@@ -188,6 +189,223 @@ begin
 end;
 $$;
 
+-- ------------------------------------------------------------ 지식창고 연결
+--
+-- 지식창고(읽을거리를 매일 가져가 정리하는 작업)는 로그인하지 않는다.
+-- 대신 앱에서 만든 '열쇠'를 내고, 그 열쇠 주인의 읽을거리 목록만 읽어 간다.
+--  - 서버에는 열쇠가 아니라 열쇠의 지문(SHA-256)만 둔다. 지문으로는 열쇠를 되살릴 수 없다.
+--  - 열쇠로 할 수 있는 일은 아래 storage_reading_queue 하나뿐이다. 읽기만 하고, 고치거나 지우지 못한다.
+--  - 이 표는 앱도 직접 읽거나 쓰지 못한다 (권한을 주지 않는다). 아래 함수들만 드나든다.
+
+create table if not exists public.storage_wiki_keys (
+  user_id uuid primary key references auth.users (id) on delete cascade,
+  key_hash text not null,
+  created_at timestamptz not null default now(),
+  last_used_at timestamptz,
+  constraint storage_wiki_keys_hash_shape check (key_hash ~ '^[0-9a-f]{64}$'),
+  constraint storage_wiki_keys_hash_unique unique (key_hash)
+);
+
+-- 줄 단위 보호를 켜고 규칙은 하나도 두지 않는다 = 표를 만든 쪽(아래 함수들) 말고는 아무도 못 드나든다.
+-- 다른 두 표와 달리 '강제(force)'는 하지 않는다. 강제하면 아래 함수들도 막히기 때문이다.
+alter table public.storage_wiki_keys enable row level security;
+revoke all on table public.storage_wiki_keys from public, anon, authenticated;
+
+-- 앱: 내 열쇠가 있는지, 언제 만들었고 마지막으로 언제 쓰였는지
+create or replace function public.storage_wiki_key_info()
+returns table (created_at timestamptz, last_used_at timestamptz)
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select k.created_at, k.last_used_at
+  from public.storage_wiki_keys k
+  where k.user_id = (select auth.uid())
+$$;
+
+-- 앱: 새 열쇠의 지문을 적는다. 이미 있으면 바꾼다 (예전 열쇠는 그 순간부터 쓸 수 없다).
+create or replace function public.storage_wiki_key_set(new_hash text)
+returns timestamptz
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+  made timestamptz := pg_catalog.clock_timestamp();
+begin
+  if me is null then
+    raise exception '로그인이 필요합니다' using errcode = '28000';
+  end if;
+  if new_hash is null or new_hash !~ '^[0-9a-f]{64}$' then
+    raise exception '열쇠 지문의 모양이 맞지 않습니다' using errcode = '22023';
+  end if;
+  insert into public.storage_wiki_keys as k (user_id, key_hash, created_at, last_used_at)
+  values (me, new_hash, made, null)
+  on conflict (user_id) do update
+    set key_hash = excluded.key_hash, created_at = excluded.created_at, last_used_at = null;
+  return made;
+end;
+$$;
+
+-- 앱: 내 열쇠를 지운다 (지식창고가 더는 읽어 가지 못한다). 지운 것이 있으면 참.
+create or replace function public.storage_wiki_key_clear()
+returns boolean
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+  gone integer;
+begin
+  if me is null then
+    raise exception '로그인이 필요합니다' using errcode = '28000';
+  end if;
+  delete from public.storage_wiki_keys k where k.user_id = me;
+  get diagnostics gone = row_count;
+  return gone > 0;
+end;
+$$;
+
+-- 지식창고: 열쇠 주인의 읽을거리를 번호(rev) 순서로 돌려준다. 지운 항목과 읽을거리가 아닌 항목은 빼고,
+-- after_rev 보다 번호가 큰 것만, 한 번에 max_rows 개(많아야 500개)까지.
+-- 열쇠가 맞지 않으면 아무것도 알려 주지 않고 거절한다.
+create or replace function public.storage_reading_queue(
+  wiki_key text,
+  after_rev bigint default 0,
+  max_rows integer default 200
+)
+returns table (
+  id uuid,
+  url text,
+  title text,
+  note text,
+  folder text,
+  tags text[],
+  reading_at timestamptz,
+  created_at timestamptz,
+  rev bigint
+)
+language plpgsql
+security definer
+set search_path = ''
+as $$
+#variable_conflict use_column
+declare
+  owner_id uuid;
+begin
+  if wiki_key is null or pg_catalog.char_length(wiki_key) not between 20 and 200 then
+    raise exception '열쇠가 맞지 않습니다' using errcode = '28000';
+  end if;
+
+  -- 마지막으로 쓰인 때를 적는다 (앱의 설정 화면에서 "지식창고가 읽어 가고 있는지" 볼 수 있게)
+  update public.storage_wiki_keys k
+    set last_used_at = pg_catalog.clock_timestamp()
+    where k.key_hash = pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(wiki_key, 'UTF8')), 'hex')
+    returning k.user_id into owner_id;
+  if owner_id is null then
+    raise exception '열쇠가 맞지 않습니다' using errcode = '28000';
+  end if;
+
+  return query
+    select i.id, i.url, i.title, i.note, i.folder, i.tags, i.reading_at, i.created_at, i.rev
+    from public.storage_items i
+    where i.user_id = owner_id
+      and i.is_reading
+      and i.deleted_at is null
+      and i.rev > coalesce(after_rev, 0)
+    order by i.rev
+    limit least(greatest(coalesce(max_rows, 200), 1), 500);
+end;
+$$;
+
+-- 함수도 필요한 쪽에만 연다. 열쇠를 만들고 지우는 일은 로그인한 본인만,
+-- 읽을거리 목록은 로그인하지 않은 쪽(열쇠를 가진 지식창고)도 부를 수 있다.
+revoke all on function public.storage_wiki_key_info() from public, anon, authenticated;
+revoke all on function public.storage_wiki_key_set(text) from public, anon, authenticated;
+revoke all on function public.storage_wiki_key_clear() from public, anon, authenticated;
+revoke all on function public.storage_reading_queue(text, bigint, integer) from public, anon, authenticated;
+grant execute on function public.storage_wiki_key_info() to authenticated;
+grant execute on function public.storage_wiki_key_set(text) to authenticated;
+grant execute on function public.storage_wiki_key_clear() to authenticated;
+grant execute on function public.storage_reading_queue(text, bigint, integer) to anon, authenticated;
+
+-- storage_items 는 줄 단위 보호를 '강제'해 두어, 표를 만든 쪽도 규칙이 있어야 읽는다.
+-- storage_reading_queue 는 표를 만든 쪽의 자격으로 실행되므로, 그 자격에 읽기 규칙을 하나 준다.
+-- (Supabase 에서는 이 자격이 보호를 건너뛰어 이 규칙이 없어도 되지만, 그 설정에 기대지 않는다.)
+-- 로그인한 사용자와 방문자는 이 자격에 속하지 않으므로, 앱 쪽에서 읽을 수 있는 범위는 그대로다.
+do $$
+begin
+  if not exists (
+    select 1 from pg_catalog.pg_policies
+    where schemaname = 'public' and tablename = 'storage_items' and policyname = 'storage_items_wiki_read'
+  ) then
+    execute pg_catalog.format(
+      'create policy storage_items_wiki_read on public.storage_items for select to %I using (true)',
+      current_user);
+  end if;
+end;
+$$;
+
+-- 스스로 확인: 임시 열쇠를 하나 만들어, 로그인하지 않은 방문자 자격으로 읽을거리 목록을 실제로 읽어 본다.
+-- 그 수가 앱(로그인한 본인)이 보는 읽을거리 수와 같아야 한다.
+-- 확인이 끝나면 일부러 오류를 내어 이 묶음에서 한 일을 모두 되돌린다 (임시 열쇠도, 바꾼 자격도 남지 않는다).
+do $$
+declare
+  probe_user uuid;
+  probe_key text := 'gwk_selftest_' || pg_catalog.md5(pg_catalog.random()::text || pg_catalog.clock_timestamp()::text);
+  expected bigint;
+  got bigint;
+  verdict text;
+begin
+  begin
+    -- 읽을거리가 가장 많은 사용자로 확인한다
+    select u.id into probe_user
+    from auth.users u
+    order by (select count(*) from public.storage_items i
+              where i.user_id = u.id and i.is_reading and i.deleted_at is null) desc
+    limit 1;
+    if probe_user is null then
+      raise exception using errcode = 'GS001', message = 'skipped: 사용자가 없음';
+    end if;
+
+    insert into public.storage_wiki_keys as k (user_id, key_hash)
+    values (probe_user, pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(probe_key, 'UTF8')), 'hex'))
+    on conflict (user_id) do update set key_hash = excluded.key_hash;
+
+    -- 앱이 보는 수: 로그인한 본인 자격으로
+    begin
+      perform pg_catalog.set_config('request.jwt.claims',
+        pg_catalog.json_build_object('sub', probe_user, 'role', 'authenticated')::text, true);
+      set local role authenticated;
+    exception when insufficient_privilege then
+      raise exception using errcode = 'GS001', message = 'skipped: 자격을 바꿀 수 없음';
+    end;
+    select count(*) into expected from public.storage_items i where i.is_reading and i.deleted_at is null;
+
+    -- 지식창고가 보는 수: 로그인하지 않은 방문자 자격으로, 열쇠를 내고
+    begin
+      perform pg_catalog.set_config('request.jwt.claims', '{"role":"anon"}', true);
+      set local role anon;
+    exception when insufficient_privilege then
+      raise exception using errcode = 'GS001', message = 'skipped: 자격을 바꿀 수 없음';
+    end;
+    select count(*) into got from public.storage_reading_queue(probe_key, 0, 500);
+
+    raise exception using errcode = 'GS001', message = case
+      when got = least(expected, 500) then 'ok'
+      else pg_catalog.format('fail: 읽을거리 %s개 가운데 %s개만 읽힘', expected, got)
+    end;
+  exception
+    when sqlstate 'GS001' then verdict := sqlerrm;
+    when others then verdict := 'fail: ' || sqlstate || ' ' || sqlerrm;
+  end;
+  perform pg_catalog.set_config('gaegol_storage.wiki_selftest', verdict, false);
+end;
+$$;
+
 -- 앱이 새 표를 바로 알아보도록 알림
 notify pgrst, 'reload schema';
 
@@ -208,9 +426,20 @@ select
                     and tgname = 'storage_items_before_write')
       and exists (select 1 from pg_catalog.pg_trigger
                   where tgrelid = 'public.storage_folders'::regclass
-                    and tgname = 'storage_folders_before_write'),
+                    and tgname = 'storage_folders_before_write')
+      and (select relrowsecurity from pg_catalog.pg_class where oid = 'public.storage_wiki_keys'::regclass)
+      and (select count(*) from pg_catalog.pg_proc
+           where pronamespace = 'public'::regnamespace
+             and proname in ('storage_wiki_key_info', 'storage_wiki_key_set', 'storage_wiki_key_clear', 'storage_reading_queue')
+             and prosecdef) = 4
+      and pg_catalog.has_function_privilege('anon', 'public.storage_reading_queue(text, bigint, integer)', 'EXECUTE')
+      and pg_catalog.has_function_privilege('authenticated', 'public.storage_wiki_key_set(text)', 'EXECUTE'),
           false)
     then '확인 필요: 이 화면을 Claude에게 보여 주세요'
+    -- 지식창고가 읽을거리를 실제로 읽어 가지 못하는 경우
+    when coalesce(pg_catalog.current_setting('gaegol_storage.wiki_selftest', true), '') like 'fail%'
+    then '확인 필요: 이 화면을 Claude에게 보여 주세요 (지식창고 읽기 확인 — '
+         || pg_catalog.current_setting('gaegol_storage.wiki_selftest', true) || ')'
     -- 앱은 쓸 수 있지만, 필요 이상의 권한이 남아 있는 경우
     when pg_catalog.has_table_privilege('authenticated', 'public.storage_items', 'TRUNCATE')
       or pg_catalog.has_table_privilege('authenticated', 'public.storage_folders', 'TRUNCATE')
@@ -219,6 +448,14 @@ select
       or pg_catalog.has_sequence_privilege('authenticated', 'public.storage_items_rev_seq', 'UPDATE')
       or pg_catalog.has_table_privilege('anon', 'public.storage_items', 'SELECT')
       or pg_catalog.has_table_privilege('anon', 'public.storage_folders', 'SELECT')
+      or pg_catalog.has_table_privilege('anon', 'public.storage_wiki_keys', 'SELECT')
+      or pg_catalog.has_table_privilege('authenticated', 'public.storage_wiki_keys', 'SELECT')
+      or pg_catalog.has_table_privilege('authenticated', 'public.storage_wiki_keys', 'INSERT')
+      or pg_catalog.has_table_privilege('authenticated', 'public.storage_wiki_keys', 'UPDATE')
+      or pg_catalog.has_table_privilege('authenticated', 'public.storage_wiki_keys', 'DELETE')
+      or pg_catalog.has_function_privilege('anon', 'public.storage_wiki_key_set(text)', 'EXECUTE')
+      or pg_catalog.has_function_privilege('anon', 'public.storage_wiki_key_clear()', 'EXECUTE')
+      or pg_catalog.has_function_privilege('anon', 'public.storage_wiki_key_info()', 'EXECUTE')
     then '준비 완료 (권한 정리는 확인 필요: 이 화면을 Claude에게 보여 주세요)'
     else '준비 완료'
   end as "개골저장소 데이터베이스";

@@ -15,12 +15,15 @@ const { chromium } = require("playwright");
 const ROOT = join(__dirname, "..");
 const BASE = process.argv[2] || "https://halfgreen801.github.io/gaegol-storage/";
 
+/** 앱의 파일은 아니지만 같은 주소에서 내주어야 하는 것 (맥의 설치 명령이 내려받는다) */
+const EXTRA_FILES = ["mac/wiki-receiver.sh"];
+
 /** sw.js 의 오프라인 보관 목록 = 앱을 이루는 파일들 */
 function shellFiles() {
   const source = readFileSync(join(ROOT, "sw.js"), "utf8");
   const list = source.slice(source.indexOf("SHELL_FILES"), source.indexOf("];", source.indexOf("SHELL_FILES")));
   const files = [...list.matchAll(/"\.\/([^"]+)"/g)].map((match) => match[1]);
-  return ["sw.js", ...files];
+  return ["sw.js", ...files, ...EXTRA_FILES];
 }
 
 function proxyFromEnv() {
