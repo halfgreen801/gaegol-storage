@@ -8,7 +8,7 @@ export class FakeServer {
     this.rows = new Map();
     this.rev = 0;
     this.now = () => Date.now();
-    this.calls = { pull: 0, push: 0 };
+    this.calls = { pull: 0, push: 0, fetch: 0 };
     this.failNext = [];
     this.rejectRow = null;
   }
@@ -43,9 +43,10 @@ export class FakeServer {
         const accepted = [];
         for (const incoming of rows) {
           const old = server.rows.get(incoming.id);
+          // 실제 서버와 같은 순서: 앞선 시계를 먼저 바로잡고, 그다음에 더 오래된 수정인지 본다.
           let editedAt = incoming.edited_at;
-          if (old && Date.parse(editedAt) < Date.parse(old.edited_at)) continue;
           if (Date.parse(editedAt) > server.now() + 5 * 60000) editedAt = new Date(server.now()).toISOString();
+          if (old && Date.parse(editedAt) < Date.parse(old.edited_at)) continue;
           server.rev += 1;
           const row = {
             ...structuredClone(incoming),
@@ -57,6 +58,14 @@ export class FakeServer {
           accepted.push({ id: row.id, rev: row.rev, edited_at: row.edited_at, updated_at: row.updated_at });
         }
         return accepted;
+      },
+      async fetch(ids) {
+        server.calls.fetch += 1;
+        guard();
+        return ids
+          .map((id) => server.rows.get(id))
+          .filter(Boolean)
+          .map((row) => structuredClone(row));
       },
       async probe() {
         guard();

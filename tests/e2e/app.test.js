@@ -4,6 +4,7 @@
 // 쓰는 법: npm run test:e2e   (Playwright 와 PostgreSQL 이 있는 환경에서)
 
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { after, before, test } from "node:test";
@@ -16,7 +17,10 @@ const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
 const OUT = fileURLToPath(new URL("./output/", import.meta.url));
 
-const USERS = Array.from({ length: 24 }, (_, n) => ({
+const AUTH_KEY = "gaegol-storage-auth";
+const LAST_USER_KEY = "gaegol-storage:last-user";
+
+const USERS = Array.from({ length: 40 }, (_, n) => ({
   id: `00000000-0000-4000-8000-${String(n + 1).padStart(12, "0")}`,
   email: `user${n + 1}@example.com`,
   password: `password-${n + 1}`,
@@ -103,6 +107,48 @@ async function add(page, fields) {
   await closed(page, "editorDialog");
 }
 
+/**
+ * 기기 안 작은 보관함(로그인 정보가 든 곳)을 읽거나 고친다.
+ * value 를 주지 않으면 읽고, 주면 그 값으로 바꾼다. 없는 값은 null.
+ */
+function deviceValue(page, key, value) {
+  return page.evaluate(
+    ([name, next]) =>
+      new Promise((resolve, reject) => {
+        const open = indexedDB.open("gaegol-storage:device");
+        // 앱이 아직 만들지 않았다면 시험이 대신 만들지 않는다
+        open.onupgradeneeded = () => open.transaction.abort();
+        open.onerror = () => resolve(null);
+        open.onsuccess = () => {
+          const database = open.result;
+          const tx = database.transaction("kv", next === null ? "readonly" : "readwrite");
+          const request = next === null ? tx.objectStore("kv").get(name) : tx.objectStore("kv").put(next, name);
+          tx.oncomplete = () => {
+            database.close();
+            resolve(next === null ? (request.result ?? null) : next);
+          };
+          tx.onerror = () => {
+            database.close();
+            reject(tx.error);
+          };
+        };
+      }),
+    [key, value ?? null],
+  );
+}
+
+/** 이 기기에 받아 둔 목록(계정별 보관소)이 남아 있는가 */
+const hasLocalStore = (page, user) =>
+  page.evaluate(async (id) => (await indexedDB.databases()).some((d) => d.name === "gaegol-storage:" + id), user.id);
+
+async function logout(page) {
+  await page.click("#settingsButton");
+  await page.click("#logoutButton");
+  await page.waitForSelector("#askDialog[open]");
+  await page.click("#askOk");
+  await page.waitForSelector("#loginView:not([hidden])");
+}
+
 async function syncNow(page) {
   await page.click("#settingsButton");
   await page.click("#syncNowButton");
@@ -115,16 +161,18 @@ async function rows(user, columns = "title, folder, tags, is_reading, deleted_at
   return result.rows;
 }
 
-async function waitRows(user, predicate, message) {
+async function waitRowsWith(user, columns, predicate, message) {
   const until = Date.now() + 15000;
   let last = [];
   while (Date.now() < until) {
-    last = await rows(user);
+    last = await rows(user, columns);
     if (predicate(last)) return last;
     await new Promise((resolve) => setTimeout(resolve, 150));
   }
   assert.fail(`${message}: ${JSON.stringify(last)}`);
 }
+
+const waitRows = (user, predicate, message) => waitRowsWith(user, undefined, predicate, message);
 
 /** 여러 개 선택했을 때의 단추가 모두 화면 안에 보이는지 */
 async function assertBulkButtonsVisible(page, width, height) {
@@ -587,12 +635,10 @@ test("서버가 꺼져 있어도 앱이 열리고 목록이 보인다 (로그인
     assert.deepEqual(cached.filter((path) => path.startsWith("/rest/") || path.startsWith("/auth/")), []);
 
     // 로그인 정보의 유효 시간이 지난 것처럼 만든다
-    await page.evaluate(() => {
-      const key = "gaegol-storage-auth";
-      const session = JSON.parse(localStorage.getItem(key));
-      session.expires_at = Math.floor(Date.now() / 1000) - 60;
-      localStorage.setItem(key, JSON.stringify(session));
-    });
+    const session = JSON.parse(await deviceValue(page, AUTH_KEY));
+    assert.ok(session.refresh_token, "로그인 정보가 기기 안 작은 보관함에 있다");
+    session.expires_at = Math.floor(Date.now() / 1000) - 60;
+    await deviceValue(page, AUTH_KEY, JSON.stringify(session));
     await own.close();
 
     const started = Date.now();
@@ -654,11 +700,14 @@ test("로그아웃하면 이 기기의 목록이 지워지고, 서버의 목록�
   assert.match(await page.textContent("#askMessage"), /다시 로그인하면 서버에서 다시 받습니다/);
   await page.click("#askOk");
   await page.waitForSelector("#loginView:not([hidden])");
-  const left = await page.evaluate(async (id) => {
-    const names = (await indexedDB.databases()).map((d) => d.name);
-    return { db: names.includes("gaegol-storage:" + id), auth: localStorage.getItem("gaegol-storage-auth"), last: localStorage.getItem("gaegol-storage:last-user") };
-  }, user.id);
-  assert.deepEqual(left, { db: false, auth: null, last: null });
+  const left = {
+    db: await hasLocalStore(page, user),
+    auth: await deviceValue(page, AUTH_KEY),
+    last: await deviceValue(page, LAST_USER_KEY),
+    // 브라우저의 작은 저장 칸(개골튜브와 함께 쓰는 곳)에는 로그인 정보를 두지 않는다
+    small: await page.evaluate(() => Object.keys(localStorage).filter((key) => key.startsWith("gaegol-storage") && !key.endsWith(":theme"))),
+  };
+  assert.deepEqual(left, { db: false, auth: null, last: null, small: [] });
   assert.equal((await rows(user)).length, 1);
 
   await page.reload();
@@ -667,6 +716,308 @@ test("로그아웃하면 이 기기의 목록이 지워지고, 서버의 목록�
   await page.fill("#loginPassword", user.password);
   await page.click("#loginSubmit");
   await waitTitles(page, ["서버에 남을 글"]);
+  await context.close();
+});
+
+test("서버에 닿지 않는 동안 로그아웃해도 이 기기에 로그인 정보가 남지 않는다", async () => {
+  const user = freshUser();
+  const own = await startServer({ pool: db.pool, users: [user] });
+  const { context, page } = await device();
+  const leftovers = async () => [await deviceValue(page, AUTH_KEY), await deviceValue(page, LAST_USER_KEY), await hasLocalStore(page, user)];
+  const loginAgain = async () => {
+    await page.fill("#loginEmail", user.email);
+    await page.fill("#loginPassword", user.password);
+    await page.click("#loginSubmit");
+    await page.waitForSelector("#appView:not([hidden])");
+  };
+  try {
+    await login(page, user, own.url);
+    await add(page, { url: "https://example.com/private", title: "남이 보면 안 되는 글" });
+    await waitRows(user, (r) => r.length === 1, "서버에 한 줄");
+    await phase(page, "idle");
+    assert.ok(JSON.parse(await deviceValue(page, AUTH_KEY)).refresh_token, "로그인 정보가 기기에 있다");
+
+    // 1) 연결은 되어 있는데 서버가 답하지 않는 경우 (서버 장애, 로그인 창이 뜨는 공용 와이파이 등)
+    own.state.auth = "down";
+    own.state.rest = "down";
+    await logout(page);
+    assert.deepEqual(await leftovers(), [null, null, false]);
+
+    // 연결이 돌아온 뒤 다음 사람이 이 브라우저를 열어도 보관함은 열리지 않는다
+    own.state.auth = "ok";
+    own.state.rest = "ok";
+    await page.reload();
+    await page.waitForSelector("#loginView:not([hidden])");
+    await page.waitForTimeout(1500);
+    assert.equal(await page.isVisible("#appView"), false);
+    assert.equal(await page.isVisible("#loginView"), true);
+
+    // 2) 기기가 아예 오프라인인 경우
+    await loginAgain();
+    await waitTitles(page, ["남이 보면 안 되는 글"]);
+    await phase(page, "idle");
+    await context.setOffline(true);
+    await logout(page);
+    assert.deepEqual(await leftovers(), [null, null, false]);
+    await context.setOffline(false);
+    await page.reload();
+    await page.waitForSelector("#loginView:not([hidden])");
+    await page.waitForTimeout(1500);
+    assert.equal(await page.isVisible("#appView"), false);
+
+    // 3) 연결되어 있을 때는 서버에도 "이 기기의 로그인만 끝났다"고 알린다
+    await loginAgain();
+    await phase(page, "idle");
+    own.state.log.length = 0;
+    await logout(page);
+    await page.waitForTimeout(500);
+    assert.ok(own.state.log.includes("POST /auth/v1/logout?scope=local"), own.state.log.join("\n"));
+  } finally {
+    await context.close();
+    await own.close();
+  }
+});
+
+test("로그아웃할 때 브라우저가 자료를 지워 주지 않으면 조용히 넘어가지 않고 알린다", async () => {
+  const user = freshUser();
+  const { context, page } = await device();
+  // 브라우저의 저장소가 "지우기"만 거절하는 상황을 만든다
+  await page.addInitScript(() => {
+    const original = IDBObjectStore.prototype.delete;
+    IDBObjectStore.prototype.delete = function (key) {
+      if (window.__failDeviceDelete && this.name === "kv") throw new DOMException("일부러 낸 실패", "UnknownError");
+      return original.call(this, key);
+    };
+  });
+  await login(page, user);
+  await phase(page, "idle");
+  await page.evaluate(() => {
+    window.__failDeviceDelete = true;
+  });
+  await logout(page);
+  assert.match(await page.textContent("#loginError"), /남은 자료를 다 지우지 못했습니다/);
+  // 지우지 못했어도 이 화면에서는 로그인 정보가 없는 것으로 다룬다
+  await page.waitForTimeout(800);
+  assert.equal(await page.isVisible("#appView"), false);
+  assert.equal(await page.isVisible("#loginView"), true);
+  await context.close();
+});
+
+test("'다시 로그인'은 로그인 정보만 지우고, 이 기기의 목록과 올리지 못한 변경은 남긴다", async () => {
+  const user = freshUser();
+  const own = await startServer({ pool: db.pool, users: [user] });
+  const { context, page } = await device();
+  try {
+    await login(page, user, own.url);
+    await add(page, { url: "https://example.com/kept-1", title: "이미 올라간 글" });
+    await waitRows(user, (r) => r.length === 1, "서버에 한 줄");
+    await phase(page, "idle");
+
+    // 로그인 정보를 새로 받아도 서버가 계속 받아 주지 않는 상황
+    own.state.rest = "unauthorized";
+    await add(page, { url: "https://example.com/kept-2", title: "아직 올리지 못한 글" });
+    await phase(page, "auth", 30000);
+    assert.match(await page.textContent("#banner"), /다시 로그인이 필요합니다/);
+
+    // 로그인 통로에 닿지 않아도 이 기기의 로그인 정보는 지워져야 한다
+    own.state.auth = "down";
+    await page.click("#banner button");
+    await page.waitForSelector("#loginView:not([hidden])");
+    assert.match(await page.textContent("#loginError"), /이 기기의 변경은 그대로 남아 있습니다/);
+    assert.deepEqual([await deviceValue(page, AUTH_KEY), await deviceValue(page, LAST_USER_KEY), await hasLocalStore(page, user)], [null, null, true]);
+
+    own.state.auth = "ok";
+    own.state.rest = "ok";
+    await page.fill("#loginEmail", user.email);
+    await page.fill("#loginPassword", user.password);
+    await page.click("#loginSubmit");
+    await waitTitles(page, ["아직 올리지 못한 글", "이미 올라간 글"]);
+    await waitRows(user, (r) => r.length === 2, "남겨 둔 변경이 다시 로그인한 뒤 올라간다");
+    await phase(page, "idle");
+  } finally {
+    await context.close();
+    await own.close();
+  }
+});
+
+test("브라우저의 작은 저장 칸이 가득 차 있어도 로그인되고, 다시 열어도 로그인된 채다", async () => {
+  const user = freshUser();
+  const { context, page } = await device();
+  await page.goto(server.url + "/");
+  await page.waitForSelector("#loginView:not([hidden])");
+  // 같은 주소를 쓰는 개골튜브가 이 칸(약 5MB)을 다 채운 상황을 만든다
+  const full = await page.evaluate(() => {
+    let n = 0;
+    for (const size of [1 << 20, 1 << 14, 1 << 8, 1]) {
+      const chunk = "x".repeat(size);
+      try {
+        for (;;) {
+          localStorage.setItem("t" + n.toString(36), chunk);
+          n += 1;
+        }
+      } catch {
+        // 이 크기로는 더 못 넣는다. 더 작은 크기로 마저 채운다.
+      }
+    }
+    try {
+      localStorage.setItem("probe", "x".repeat(1000));
+      return false;
+    } catch {
+      return true;
+    }
+  });
+  assert.equal(full, true, "작은 저장 칸에 로그인 정보만 한 크기도 더 들어가지 않는다");
+
+  await page.fill("#loginEmail", user.email);
+  await page.fill("#loginPassword", user.password);
+  await page.click("#loginSubmit");
+  await page.waitForSelector("#appView:not([hidden])");
+  await add(page, { url: "https://example.com/quota", title: "저장 칸이 가득 찬 채 저장" });
+  await waitRows(user, (r) => r.length === 1, "서버에 한 줄");
+  await phase(page, "idle");
+
+  await page.reload();
+  await page.waitForSelector("#appView:not([hidden])");
+  await waitTitles(page, ["저장 칸이 가득 찬 채 저장"]);
+  await phase(page, "idle");
+  assert.equal(await page.isVisible("#loginView"), false, "로그인 화면으로 돌아가지 않는다");
+  await context.close();
+});
+
+test("받기는 되고 올리기에서 끊겨도, 받은 것은 바로 화면에 나타난다", async () => {
+  const user = freshUser();
+  const own = await startServer({ pool: db.pool, users: [user] });
+  const { context, page } = await device();
+  try {
+    await login(page, user, own.url);
+    await phase(page, "idle");
+    own.state.rest = "push-down";
+    // 다른 기기가 서버에 올려 둔 글
+    await asUser(db.pool, user.id, (c) =>
+      c.query("insert into public.storage_items (id, url, title, created_at, edited_at) values ($1, $2, $3, now() - interval '1 minute', now() - interval '1 minute')", [
+        randomUUID(),
+        "https://example.com/from-other-device",
+        "다른 기기에서 온 글",
+      ]),
+    );
+    // 이 기기에서 저장하면 맞추기가 시작된다: 받기는 되고, 올리기는 끊긴다
+    await add(page, { url: "https://example.com/mine", title: "이 기기에서 저장" });
+    await waitTitles(page, ["이 기기에서 저장", "다른 기기에서 온 글"]);
+    await phase(page, "offline");
+    assert.match(await page.textContent("#syncText"), /오프라인 · 대기 1/);
+    assert.equal((await rows(user)).length, 1, "이 기기의 글은 아직 올라가지 않았다");
+
+    own.state.rest = "ok";
+    await syncNow(page);
+    await waitRows(user, (r) => r.length === 2, "연결된 뒤 올라감");
+    await phase(page, "idle");
+  } finally {
+    await context.close();
+    await own.close();
+  }
+});
+
+test("고치는 창을 열어 둔 사이 다른 기기가 바꾼 칸은 덮어쓰지 않는다", async () => {
+  const user = freshUser();
+  const { context, page } = await device();
+  await login(page, user);
+  await add(page, { url: "https://example.com/merge", title: "처음 제목", note: "처음 메모", folder: "처음 폴더" });
+  await waitRows(user, (r) => r.length === 1, "서버에 한 줄");
+  await phase(page, "idle");
+
+  await page.click('#list .item [data-act="edit"]');
+  await page.waitForSelector("#editorDialog[open]");
+
+  // 창이 열려 있는 동안 다른 기기가 메모와 폴더를 고치고, 이 기기가 그것을 받는다
+  await asUser(db.pool, user.id, (c) =>
+    c.query("update public.storage_items set note = $1, folder = $2, edited_at = clock_timestamp() where url = $3", [
+      "다른 기기가 고친 메모",
+      "다른 기기 폴더",
+      "https://example.com/merge",
+    ]),
+  );
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await page.waitForFunction(() => document.querySelector("#list .item-meta")?.textContent.includes("다른 기기 폴더"));
+  assert.equal(await page.inputValue("#editorNote"), "처음 메모", "열려 있는 창의 내용은 멋대로 바뀌지 않는다");
+
+  // 이 기기는 제목만 고쳐서 저장한다
+  await page.fill("#editorItemTitle", "이 기기가 고친 제목");
+  await page.click("#editorSave");
+  await closed(page, "editorDialog");
+  const saved = await waitRowsWith(user, "title, note, folder", (r) => r[0].title === "이 기기가 고친 제목", "제목이 서버에");
+  assert.deepEqual(saved, [{ title: "이 기기가 고친 제목", note: "다른 기기가 고친 메모", folder: "다른 기기 폴더" }]);
+  await phase(page, "idle");
+  await waitTitles(page, ["이 기기가 고친 제목"]);
+  assert.match(await page.textContent("#list .item-meta"), /다른 기기 폴더/);
+  await context.close();
+});
+
+test("서버가 답을 하지 않으면 정해진 시간 뒤 오프라인으로 알리고, 답하기 시작하면 이어서 올린다", async () => {
+  const user = freshUser();
+  const own = await startServer({ pool: db.pool, users: [user], config: { requestTimeoutMs: 1500 } });
+  const { context, page } = await device();
+  try {
+    await login(page, user, own.url);
+    await phase(page, "idle");
+    own.state.rest = "hang";
+    const started = Date.now();
+    await add(page, { url: "https://example.com/no-answer", title: "답 없는 서버에 저장" });
+    await phase(page, "syncing");
+    await phase(page, "offline", 12000);
+    assert.ok(Date.now() - started < 10000, `기다리는 시간에 끝이 있다 (${Date.now() - started}ms)`);
+    assert.match(await page.textContent("#syncText"), /오프라인 · 대기 1/);
+    assert.equal(await page.isHidden("#banner"), true);
+
+    own.state.rest = "ok";
+    await syncNow(page);
+    await waitRows(user, (r) => r.length === 1, "답하기 시작한 뒤 올라감");
+    await phase(page, "idle");
+  } finally {
+    await context.close();
+    await own.close();
+  }
+});
+
+test("다른 창에서 다른 계정으로 로그인하면 이 창도 그 계정의 보관함으로 바뀐다 (두 계정의 목록이 섞이지 않는다)", async () => {
+  const one = freshUser();
+  const two = freshUser();
+  const { context, page } = await device();
+  await page.goto(server.url + "/");
+  await page.waitForSelector("#loginView:not([hidden])");
+  const second = await newPage(context);
+  await second.goto(server.url + "/");
+  await second.waitForSelector("#loginView:not([hidden])");
+
+  // 첫 창: 첫 계정으로 로그인해서 저장
+  await page.fill("#loginEmail", one.email);
+  await page.fill("#loginPassword", one.password);
+  await page.click("#loginSubmit");
+  await page.waitForSelector("#appView:not([hidden])");
+  await add(page, { url: "https://example.com/one", title: "첫 계정의 글" });
+  await waitRows(one, (r) => r.length === 1, "첫 계정의 글이 서버에");
+  await phase(page, "idle");
+
+  // 둘째 창: 둘째 계정으로 로그인해서 저장
+  await second.fill("#loginEmail", two.email);
+  await second.fill("#loginPassword", two.password);
+  await second.click("#loginSubmit");
+  await second.waitForSelector("#appView:not([hidden])");
+  await add(second, { url: "https://example.com/two", title: "둘째 계정의 글" });
+  await waitRows(two, (r) => r.length === 1, "둘째 계정의 글이 서버에");
+
+  // 첫 창도 둘째 계정의 보관함으로 바뀐다
+  await waitTitles(page, ["둘째 계정의 글"]);
+  await page.click("#settingsButton");
+  assert.equal(await page.textContent("#settingsAccount"), two.email);
+  await page.click("#settingsDialog [data-close]");
+  await closed(page, "settingsDialog");
+
+  // 바뀐 창에서 저장한 것은 둘째 계정에만 들어간다
+  await add(page, { url: "https://example.com/after-switch", title: "바뀐 창에서 저장" });
+  await waitRows(two, (r) => r.length === 2, "둘째 계정에 두 줄");
+  await phase(page, "idle");
+  assert.deepEqual((await rows(one)).map((r) => r.title), ["첫 계정의 글"]);
+  assert.deepEqual((await rows(two)).map((r) => r.title).sort(), ["둘째 계정의 글", "바뀐 창에서 저장"].sort());
   await context.close();
 });
 

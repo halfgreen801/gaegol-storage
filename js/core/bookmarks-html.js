@@ -16,33 +16,58 @@ export function decodeEntities(text) {
   });
 }
 
+// 아래 세 함수는 일부러 글자를 한 번씩만 훑는다. 깨졌거나 일부러 꼬아 만든 파일
+// (닫히지 않는 꺾쇠나 따옴표가 수만 개 이어지는 것)을 읽다가 화면이 멈추지 않게 하기 위해서다.
+
+/** `<…>` 를 걷어 낸다. 닫히지 않은 `<` 는 글자로 둔다. */
 function stripTags(text) {
-  return text.replace(/<[^>]*>/g, "");
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const lt = text.indexOf("<", i);
+    const gt = lt === -1 ? -1 : text.indexOf(">", lt + 1);
+    if (gt === -1) break;
+    out += text.slice(i, lt);
+    i = gt + 1;
+  }
+  return out + text.slice(i);
 }
 
-/** `<` 위치에서 시작해 꼬리표의 끝(`>`)을 찾는다. 따옴표 안의 `>` 는 건너뛴다. */
+/**
+ * `<` 위치에서 시작해 꼬리표의 끝(`>`)을 찾는다. 따옴표 안의 `>` 는 건너뛴다.
+ * 결과: [끝 위치 (못 찾으면 -1), 어디까지 살폈는지]
+ *
+ * 따옴표가 열린 채 줄이 바뀌고 다음 줄이 새 꼬리표로 시작하면, 따옴표 짝이 어긋난 줄로 보고 그만둔다.
+ * (그러지 않으면 다음에 나오는 따옴표까지, 그 사이의 즐겨찾기를 통째로 속성 값으로 삼켜 버린다.)
+ */
 function tagEnd(text, start) {
   let quote = "";
-  for (let i = start + 1; i < text.length; i += 1) {
+  let i = start + 1;
+  for (; i < text.length; i += 1) {
     const ch = text[i];
     if (quote) {
       if (ch === quote) quote = "";
+      else if (ch === "\n" && /^\s*</.test(text.slice(i + 1, i + 200))) break;
     } else if (ch === '"' || ch === "'") {
       quote = ch;
     } else if (ch === ">") {
-      return i;
+      return [i, i];
     }
   }
-  return -1;
+  return [-1, i];
 }
 
 function readAttributes(source) {
   const attrs = {};
-  const re = /([a-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/gi;
+  // 값 부분을 "있어도 되고 없어도 되는 것"으로 둔다. 그래야 `=` 없이 길게 이어진 글자를
+  // 한 번에 지나간다 (값이 꼭 있어야 한다고 쓰면 글자마다 처음부터 다시 훑는다).
+  const re = /([a-z_:][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/gi;
   let m;
   while ((m = re.exec(source)) !== null) {
+    const value = m[2] ?? m[3] ?? m[4];
+    if (value === undefined) continue;
     const name = m[1].toLowerCase();
-    if (!(name in attrs)) attrs[name] = decodeEntities(m[2] ?? m[3] ?? m[4] ?? "");
+    if (!(name in attrs)) attrs[name] = decodeEntities(value);
   }
   return attrs;
 }
@@ -70,6 +95,10 @@ export function parseBookmarksHtml(text, nowMs = Date.now()) {
   let pendingFolder = null;
   let last = null;
   let i = 0;
+  // 따옴표 짝이 안 맞는 줄에서는 꼬리표의 끝을 찾느라 파일 끝까지 헛돈다.
+  // 그런 줄이 아주 많은 파일에서는 따옴표 살피기를 그만두고 가장 가까운 닫는 표시만 쓴다.
+  let wasted = 0;
+  const patience = Math.max(source.length * 4, 1000000);
 
   while (i < source.length) {
     const lt = source.indexOf("<", i);
@@ -79,9 +108,12 @@ export function parseBookmarksHtml(text, nowMs = Date.now()) {
       i = close === -1 ? source.length : close + 3;
       continue;
     }
-    let end = tagEnd(source, lt);
+    let [end, reached] = wasted > patience ? [-1, lt] : tagEnd(source, lt);
     // 따옴표 짝이 안 맞는 줄이 있어도 뒤의 즐겨찾기를 잃지 않도록, 가장 가까운 닫는 표시로 물러선다.
-    if (end === -1) end = source.indexOf(">", lt);
+    if (end === -1) {
+      wasted += reached - lt;
+      end = source.indexOf(">", lt);
+    }
     if (end === -1) break;
     const inner = source.slice(lt + 1, end);
     const name = (inner.match(/^\/?\s*([a-z0-9]+)/i) || [])[1]?.toLowerCase() || "";
@@ -141,10 +173,15 @@ function esc(text) {
     .replace(/"/g, "&quot;");
 }
 
-/** 항목들을 브라우저가 가져올 수 있는 즐겨찾기 파일로 만든다. 지운 항목은 빼고 넘겨야 한다. */
+/**
+ * 항목들을 브라우저가 가져올 수 있는 즐겨찾기 파일로 만든다. 지운 항목은 빼고 넘겨야 한다.
+ * 웹 주소(http, https)가 아닌 것은 넣지 않는다: 이 파일을 브라우저에 넣으면 누르는 즉시 실행되는
+ * 즐겨찾기(javascript: 등)가 될 수 있기 때문이다. 앱으로는 그런 주소를 저장할 수 없지만 한 번 더 막는다.
+ */
 export function buildBookmarksHtml(items) {
   const root = { folders: new Map(), items: [] };
   for (const item of items) {
+    if (!/^https?:\/\//i.test(String(item.url ?? ""))) continue;
     let node = root;
     for (const name of item.folder ? item.folder.split("/") : []) {
       if (!node.folders.has(name)) node.folders.set(name, { folders: new Map(), items: [] });

@@ -3,7 +3,7 @@
 // 그래서 새 판을 올린 뒤 따로 손대지 않아도 다음에 열 때 새 판이 적용된다.
 
 const CACHE_PREFIX = "gaegol-storage-shell-";
-const CACHE_NAME = CACHE_PREFIX + "v1";
+const CACHE_NAME = CACHE_PREFIX + "v2";
 const SHELL_FILES = [
   "./",
   "./index.html",
@@ -21,6 +21,7 @@ const SHELL_FILES = [
   "./js/ui/dom.js",
   "./js/core/backup.js",
   "./js/core/bookmarks-html.js",
+  "./js/core/device-kv.js",
   "./js/core/filter.js",
   "./js/core/importer.js",
   "./js/core/model.js",
@@ -60,20 +61,23 @@ self.addEventListener("fetch", (event) => {
   // 공유 메뉴가 붙여 보내는 "?url=…" 같은 꼬리표는 떼고 본다.
   const plain = url.origin + url.pathname;
   if (!SHELL_URLS.has(plain)) return;
-  event.respondWith(networkFirst(request, plain));
+  event.respondWith(networkFirst(event, plain));
 });
 
-async function networkFirst(request, plain) {
-  const cache = await caches.open(CACHE_NAME);
+async function networkFirst(event, plain) {
+  // 보관함을 못 여는 브라우저(저장 공간 부족 등)에서도 앱은 열려야 한다.
+  const cache = await caches.open(CACHE_NAME).catch(() => null);
+  let response;
   try {
-    const response = await withTimeout(fetch(request, { cache: "no-cache" }), NETWORK_WAIT);
-    if (response.ok) await cache.put(plain, response.clone());
-    return response;
+    response = await withTimeout(fetch(event.request, { cache: "no-cache" }), NETWORK_WAIT);
   } catch (error) {
-    const hit = await cache.match(plain);
+    const hit = cache ? await cache.match(plain).catch(() => undefined) : undefined;
     if (hit) return hit;
     throw error;
   }
+  // 보관에 실패해도 방금 받은 파일은 그대로 쓴다.
+  if (response.ok && cache) event.waitUntil(cache.put(plain, response.clone()).catch(() => {}));
+  return response;
 }
 
 function withTimeout(promise, ms) {

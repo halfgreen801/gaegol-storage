@@ -98,6 +98,36 @@ test("로그인하지 않으면 읽지도 쓰지도 못한다", async () => {
   await assert.rejects(asAnon(db.pool, (c) => c.query("select nextval('public.storage_items_rev_seq')")), /permission denied/);
 });
 
+test("Supabase 가 미리 주는 권한 중 앱에 필요한 것만 남긴다 (표 비우기, 번호 되돌리기는 못 한다)", async () => {
+  const granted = await db.pool.query(
+    `select grantee, string_agg(privilege_type, ',' order by privilege_type) as privileges
+       from information_schema.role_table_grants
+      where table_schema = 'public' and table_name = 'storage_items' and grantee in ('anon', 'authenticated', 'PUBLIC')
+      group by grantee`,
+  );
+  assert.deepEqual(granted.rows, [{ grantee: "authenticated", privileges: "DELETE,INSERT,SELECT,UPDATE" }]);
+
+  const sequence = await db.pool.query(
+    `select has_sequence_privilege('authenticated', 'public.storage_items_rev_seq', 'USAGE') as usage,
+            has_sequence_privilege('authenticated', 'public.storage_items_rev_seq', 'UPDATE') as update,
+            has_sequence_privilege('authenticated', 'public.storage_items_rev_seq', 'SELECT') as read,
+            has_sequence_privilege('anon', 'public.storage_items_rev_seq', 'USAGE') as anon_usage,
+            has_function_privilege('authenticated', 'public.storage_items_before_write()', 'EXECUTE') as fn,
+            has_function_privilege('anon', 'public.storage_items_before_write()', 'EXECUTE') as anon_fn`,
+  );
+  assert.deepEqual(sequence.rows[0], { usage: true, update: false, read: false, anon_usage: false, fn: false, anon_fn: false });
+
+  const mine = row({ title: "비우기 시도 뒤에도 남는 글" });
+  await push(ALICE, [mine]);
+  await assert.rejects(asUser(db.pool, BOB, (c) => c.query("truncate public.storage_items")), /permission denied/);
+  await assert.rejects(asUser(db.pool, BOB, (c) => c.query("select setval('public.storage_items_rev_seq', 1, false)")), /permission denied/);
+  await assert.rejects(asAnon(db.pool, (c) => c.query("truncate public.storage_items")), /permission denied/);
+  const before = (await pull(ALICE)).rows.find((r) => r.id === mine.id);
+  assert.ok(before, "글이 남아 있다");
+  const next = await push(ALICE, [{ ...mine, title: "번호는 계속 커진다", edited_at: iso(T0 + 1000) }]);
+  assert.ok(next.rows[0].rev > before.rev);
+});
+
 test("남의 줄은 보지도, 고치지도, 지우지도, 가로채지도 못한다", async () => {
   const mine = row({ title: "앨리스의 글" });
   const pushed = await push(ALICE, [mine]);
@@ -223,6 +253,75 @@ test("기기 시계가 5분 넘게 앞서 있으면 서버 시각으로 바로�
   assert.equal(later.rows.length, 1);
 });
 
+test("앞선 시계는 '더 오래된 수정' 판정보다 먼저 바로잡는다 (묶어 올리기와 직접 고치기 모두)", async () => {
+  // 4분 앞선 시각의 줄 (5분 이내라 그대로 저장된다)
+  const item = row({ edited_at: iso(Date.now() + 4 * 60000) });
+  await push(ALICE, [item]);
+
+  // 3시간 앞선 시각으로 올린다: 바로잡으면 '지금'이고, 저장된 줄(4분 뒤)보다 이르므로 버린다
+  const upsert = await push(ALICE, [{ ...item, title: "3시간 앞선 기기", edited_at: iso(Date.now() + 3 * 3600000) }]);
+  assert.deepEqual(upsert.rows, []);
+
+  // 직접 고치기(UPDATE)도 같은 순서로 판정한다
+  const direct = await asUser(db.pool, ALICE, (c) =>
+    c.query("update public.storage_items set title = '직접 고침', edited_at = $2 where id = $1", [item.id, iso(Date.now() + 3 * 3600000)]),
+  );
+  assert.equal(direct.rowCount, 0);
+  const stored = (await pull(ALICE)).rows.find((r) => r.id === item.id);
+  assert.equal(stored.title, "제목");
+  assert.equal(Date.parse(stored.edited_at), Date.parse(item.edited_at), "저장된 시각이 뒤로 가지 않는다");
+});
+
+test("줄의 식별자는 바꿀 수 없다", async () => {
+  const mine = row();
+  await push(ALICE, [mine]);
+  const other = newId();
+  await asUser(db.pool, ALICE, (c) => c.query("update public.storage_items set id = $2, edited_at = $3 where id = $1", [mine.id, other, iso(T0 + 1000)]));
+  const found = await db.pool.query("select id from public.storage_items where id = any($1::uuid[])", [[mine.id, other]]);
+  assert.deepEqual(found.rows.map((r) => r.id), [mine.id]);
+});
+
+test("올리는 줄에 주인을 적어 보낸다: 본인이면 받고, 다른 계정의 로그인 정보로는 거절한다", async () => {
+  const mine = { ...row({ title: "앨리스가 주인" }), user_id: ALICE };
+  const ok = await push(ALICE, [mine]);
+  assert.equal(ok.status, 201);
+  assert.equal(ok.rows.length, 1);
+  // 고칠 때도 주인을 적어 보낸다
+  const again = await push(ALICE, [{ ...mine, title: "고침", edited_at: iso(T0 + 1000) }]);
+  assert.equal(again.rows.length, 1);
+
+  // 같은 브라우저에서 계정이 바뀐 직후: 앨리스의 줄이 밥의 로그인 정보로 올라가려 한다
+  const leaked = await push(BOB, [{ ...row({ title: "앨리스의 새 글" }), user_id: ALICE }]);
+  assert.equal(leaked.status, 403);
+  assert.equal(leaked.body.code, "42501");
+  const overwrite = await push(BOB, [{ ...mine, title: "밥의 정보로 덮어쓰기", edited_at: iso(T0 + 5000) }]);
+  assert.equal(overwrite.status, 403);
+
+  // 받을 때도 주인을 지정한다: 밥의 로그인 정보로 앨리스의 줄을 청하면 빈 답이 온다
+  const params = new URLSearchParams({ select: "*", user_id: `eq.${ALICE}`, rev: "gt.0", order: "rev.asc", limit: "500" });
+  const asBob = await handleRest(db.pool, { method: "GET", path: "/storage_items", params, claims: { role: "authenticated", sub: BOB } });
+  assert.deepEqual(JSON.parse(asBob.text), []);
+  const asAlice = await handleRest(db.pool, { method: "GET", path: "/storage_items", params, claims: { role: "authenticated", sub: ALICE } });
+  const own = JSON.parse(asAlice.text).find((r) => r.id === mine.id);
+  assert.equal(own.title, "고침");
+});
+
+test("식별자로 받기: 본인의 줄만 온다", async () => {
+  const a = row({ title: "하나" });
+  const b = row({ title: "둘" });
+  await push(ALICE, [a, b]);
+  const params = new URLSearchParams({ select: "*", user_id: `eq.${ALICE}`, id: `in.(${a.id},${b.id},${newId()})` });
+  const mine = await handleRest(db.pool, { method: "GET", path: "/storage_items", params, claims: { role: "authenticated", sub: ALICE } });
+  assert.deepEqual(JSON.parse(mine.text).map((r) => r.title).sort(), ["둘", "하나"]);
+  const others = await handleRest(db.pool, {
+    method: "GET",
+    path: "/storage_items",
+    params: new URLSearchParams({ select: "*", id: `in.(${a.id})` }),
+    claims: { role: "authenticated", sub: BOB },
+  });
+  assert.deepEqual(JSON.parse(others.text), []);
+});
+
 test("길이 한도를 넘거나 모양이 틀린 내용은 거절한다", async () => {
   const cases = [
     ["제목 301자", { title: "가".repeat(301) }],
@@ -232,6 +331,9 @@ test("길이 한도를 넘거나 모양이 틀린 내용은 거절한다", async
     ["폴더 201자", { folder: "가".repeat(201) }],
     ["태그 21개", { tags: Array.from({ length: 21 }, (_, i) => `t${i}`) }],
     ["빈 태그 값", { tags: ["a", null] }],
+    ["웹 주소가 아닌 것 (javascript:)", { url: "javascript:alert(1)" }],
+    ["웹 주소가 아닌 것 (data:)", { url: "data:text/html,<script>alert(1)</script>" }],
+    ["앞에 빈칸이 있는 주소", { url: " https://example.com/" }],
   ];
   for (const [name, patch] of cases) {
     const result = await push(ALICE, [row(patch)]);

@@ -7,6 +7,9 @@ const COLUMNS =
   "id,url,title,note,folder,tags,is_reading,reading_at,source,created_at,edited_at,deleted_at,updated_at,rev";
 const PUSH_RETURN = "id,rev,edited_at,updated_at";
 
+/** 요청 하나를 기다리는 가장 긴 시간. 답이 없는 요청이 맞추기 전체를 붙잡아 두지 않게 한다. */
+export const REQUEST_TIMEOUT = 30000;
+
 /** Supabase 가 돌려준 오류를 앱이 다루는 종류로 나눈다. */
 export function toRemoteError(error, status = 0) {
   const code = String(error?.code || "");
@@ -31,34 +34,57 @@ export function toRemoteError(error, status = 0) {
   return new RemoteError("unknown", message, info);
 }
 
-export function createRemote(client) {
-  return {
-    /** afterRev 보다 번호가 큰 줄을 번호 순서로 limit 개까지 */
-    async pull(afterRev, limit) {
-      const { data, error, status } = await client
-        .from(TABLE)
-        .select(COLUMNS)
-        .gt("rev", afterRev)
-        .order("rev", { ascending: true })
-        .limit(limit);
+/**
+ * userId: 이 기기 안 보관소의 주인. 주면 그 사람의 줄만 읽고, 올리는 줄에도 주인을 적는다.
+ *   서버도 본인 줄만 허락하지만(RLS), 같은 브라우저의 다른 창에서 다른 계정으로 바꾼 직후에
+ *   두 계정의 목록이 섞이는 일을 한 번 더 막는다: 다른 계정의 로그인 정보로는 읽으면 빈 답이,
+ *   올리면 거절이 돌아온다.
+ * timeoutMs: 요청 하나를 기다리는 가장 긴 시간
+ */
+export function createRemote(client, { userId = null, timeoutMs = REQUEST_TIMEOUT } = {}) {
+  const wait = Number(timeoutMs) > 0 ? Number(timeoutMs) : REQUEST_TIMEOUT;
+  const mine = (query) => (userId ? query.eq("user_id", userId) : query);
+
+  /**
+   * 요청을 보내고 답을 기다린다. 정해진 시간 안에 답이 없으면 끊는다 (연결 문제로 다룬다).
+   * 다시 시도하는 일은 sync-controller 가 맡으므로 라이브러리의 자체 재시도는 끈다.
+   * 그래야 연결이 끊겼을 때 곧바로 '오프라인'으로 보인다.
+   */
+  async function send(build) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), wait);
+    try {
+      let query = build().abortSignal(controller.signal);
+      if (typeof query.retry === "function") query = query.retry(false);
+      const { data, error, status } = await query;
       if (error) throw toRemoteError(error, status);
       return data || [];
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return {
+    /** afterRev 보다 번호가 큰 줄을 번호 순서로 limit 개까지 */
+    pull(afterRev, limit) {
+      return send(() => mine(client.from(TABLE).select(COLUMNS)).gt("rev", afterRev).order("rev", { ascending: true }).limit(limit));
     },
 
     /** 줄들을 올린다. 서버가 받아들인 줄의 번호와 시각을 돌려준다. */
-    async push(rows) {
-      const { data, error, status } = await client
-        .from(TABLE)
-        .upsert(rows, { onConflict: "id" })
-        .select(PUSH_RETURN);
-      if (error) throw toRemoteError(error, status);
-      return data || [];
+    push(rows) {
+      const owned = userId ? rows.map((row) => ({ ...row, user_id: userId })) : rows;
+      return send(() => client.from(TABLE).upsert(owned, { onConflict: "id" }).select(PUSH_RETURN));
+    },
+
+    /** 식별자로 줄들을 받는다 (서버가 받지 않은 항목을 정리할 때) */
+    fetch(ids) {
+      if (!ids.length) return Promise.resolve([]);
+      return send(() => mine(client.from(TABLE).select(COLUMNS)).in("id", ids));
     },
 
     /** 표에 닿을 수 있는지만 본다 (연결 점검용) */
     async probe() {
-      const { error, status } = await client.from(TABLE).select("id").limit(1);
-      if (error) throw toRemoteError(error, status);
+      await send(() => mine(client.from(TABLE).select("id")).limit(1));
       return true;
     },
   };

@@ -2,7 +2,7 @@
 // 실제 PostgreSQL 위에서 그대로 한다: 요청마다 역할을 바꾸고, 같은 모양의 SQL 을 실행하고,
 // 같은 모양으로 답한다.
 //
-// 앱이 실제로 보내는 세 가지 요청만 받는다. 그 밖의 모양은 조용히 넘기지 않고 거절해서,
+// 앱이 실제로 보내는 요청 모양만 받는다. 그 밖의 모양은 조용히 넘기지 않고 거절해서,
 // 시험이 "진짜 통로라면 안 됐을 요청"을 통과시키는 일이 없게 한다.
 
 import { asRole } from "./db.js";
@@ -72,6 +72,19 @@ export async function handleRest(pool, request) {
           if (!m) throw fail(400, "PGRST100", `unsupported filter: rev=${value}`);
           values.push(m[1]);
           where.push(`rev > $${values.length}::bigint`);
+        } else if (key === "user_id") {
+          // user_id=eq.<식별자> — 이 사람의 줄만
+          const m = /^eq\.([0-9a-fA-F-]{36})$/.exec(value);
+          if (!m) throw fail(400, "PGRST100", `unsupported filter: user_id=${value}`);
+          values.push(m[1]);
+          where.push(`user_id = $${values.length}::uuid`);
+        } else if (key === "id") {
+          // id=in.(a,b,c) — 식별자로 받기
+          const m = /^in\.\(([0-9a-fA-F,"-]*)\)$/.exec(value);
+          if (!m) throw fail(400, "PGRST100", `unsupported filter: id=${value}`);
+          const ids = m[1].split(",").map((id) => id.replace(/^"(.*)"$/, "$1")).filter(Boolean);
+          values.push(ids);
+          where.push(`id = any($${values.length}::uuid[])`);
         } else if (key === "order") {
           if (value !== "rev.asc") throw fail(400, "PGRST100", `unsupported order: ${value}`);
           order = " order by rev asc";

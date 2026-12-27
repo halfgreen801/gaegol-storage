@@ -16,6 +16,25 @@ const RETURN_GAP = 10000;
 
 const STOPPED = { outcome: "stopped", stats: null };
 
+/** 일을 시키고 ms 만큼만 기다린다. 늦으면 연결 문제로 다룬다 (실패는 그대로 넘긴다). */
+function orUnreachable(work, ms) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new RemoteError("network", "서버에 연결하지 못했습니다")), ms);
+    Promise.resolve()
+      .then(work)
+      .then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      );
+  });
+}
+
 /** 일을 시키고 ms 만큼만 기다린다. 늦거나 실패하면 null. */
 function settleWithin(work, ms) {
   return new Promise((resolve) => {
@@ -76,6 +95,19 @@ export function createSyncController({
     }
   }
 
+  /**
+   * 맞추는 도중 기기 안 보관소에 무언가 적힐 때마다 불린다. 맞추기가 끝까지 가지 못해도
+   * 그때까지 받은 것은 화면에 나타나야 한다 (다음 맞추기는 그 줄들을 다시 알려 주지 않는다).
+   */
+  function notifyChanged(items) {
+    if (stopped || !items.length) return;
+    try {
+      onChanged(items);
+    } catch (error) {
+      console.error(error);
+    }
+  }
+
   async function refreshCounts() {
     try {
       const counts = await store.countPending();
@@ -129,7 +161,7 @@ export function createSyncController({
 
     let stats;
     try {
-      stats = await syncOnce({ store, remote, ...options });
+      stats = await syncOnce({ store, remote, ...options, onChanged: notifyChanged });
     } catch (error) {
       if (stopped) return null;
       if (!(error instanceof RemoteError)) {
@@ -140,7 +172,7 @@ export function createSyncController({
         let refreshed = false;
         let unreachable = null;
         try {
-          refreshed = Boolean(await refreshSession());
+          refreshed = Boolean(await orUnreachable(refreshSession, sessionWaitMs));
         } catch (refreshError) {
           // 연결이 끊겨 새 로그인 정보를 받지 못한 것은 로그인이 풀린 것과 다르다.
           if (refreshError instanceof RemoteError && refreshError.kind === "network") unreachable = refreshError;
@@ -164,13 +196,6 @@ export function createSyncController({
     status.message = "";
     status.code = "";
     status.lastSyncAt = new Date().toISOString();
-    if (stats.changed.length) {
-      try {
-        onChanged(stats.changed);
-      } catch (error) {
-        console.error(error);
-      }
-    }
     return { pulled: stats.pulled, pushed: stats.pushed, failed: stats.failed, trashed: stats.trashed };
   }
 

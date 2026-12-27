@@ -4,7 +4,8 @@ import { buildBackup, parseBackup } from "./core/backup.js";
 import { buildBookmarksHtml, parseBookmarksHtml } from "./core/bookmarks-html.js";
 import { buildFolderTree, countTags, countViews, filterItems, isInFolder, listFolders } from "./core/filter.js";
 import { planImport } from "./core/importer.js";
-import { cleanFolder, createItem, editItem, restoreItem, trashItem, TRASH_DAYS } from "./core/model.js";
+import { createDeviceKv } from "./core/device-kv.js";
+import { cleanFolder, cleanNote, cleanTags, cleanTitle, createItem, TRASH_DAYS } from "./core/model.js";
 import { createRemote } from "./core/remote-supabase.js";
 import { openStore } from "./core/store.js";
 import { RemoteError } from "./core/sync.js";
@@ -12,7 +13,7 @@ import { displayHost, displayUrl, extractUrlFromText, parseUserUrl, urlKey } fro
 import { createSyncController } from "./sync-controller.js";
 import { $, clear, h, hueOf, icon, relativeDay, relativeTime } from "./ui/dom.js";
 
-const VERSION = "0.1.0";
+const VERSION = "0.1.1";
 const THEME_KEY = "gaegol-storage:theme";
 const LAST_USER_KEY = "gaegol-storage:last-user";
 const INCOMING_KEY = "gaegol-storage:incoming";
@@ -22,6 +23,7 @@ const MAX_IMPORT_BYTES = 30 * 1024 * 1024;
 const TAGS_SHOWN = 30;
 
 const config = window.GAEGOL_STORAGE_CONFIG || {};
+const deviceKv = createDeviceKv();
 
 const els = {};
 for (const id of [
@@ -61,7 +63,7 @@ const ui = {
   status: { phase: "idle", lastSyncAt: null, waiting: 0, failed: 0, message: "", code: "" },
 };
 
-let editing = null; // { id } 고치는 중인 항목, 새로 추가할 때는 { id: null }
+let editing = null; // { id, shown } 고치는 중인 항목과 창을 열 때 보여 준 내용. 새로 추가할 때는 id 가 null
 let pendingImport = null;
 
 // ---------------------------------------------------------------- 작은 도구
@@ -154,10 +156,56 @@ function writeJson(storage, key, value) {
   }
 }
 
-function readLastUser() {
-  const user = readJson(localStorage, LAST_USER_KEY);
-  return user && typeof user.id === "string" && user.id ? { id: user.id, email: String(user.email || "") } : null;
+/** 이 기기에서 마지막으로 로그인한 사람. 오프라인에서도 목록을 바로 열기 위해 기억한다. */
+async function readLastUser() {
+  try {
+    const user = JSON.parse((await deviceKv.getItem(LAST_USER_KEY)) || "null");
+    return user && typeof user.id === "string" && user.id ? { id: user.id, email: String(user.email || "") } : null;
+  } catch {
+    return null;
+  }
 }
+
+function writeLastUser(user) {
+  return user ? deviceKv.setItem(LAST_USER_KEY, JSON.stringify(user)) : deviceKv.removeItem(LAST_USER_KEY);
+}
+
+/**
+ * 이 기기의 로그인 정보를 지운다. 서버에 닿지 않아도 지운다.
+ * (라이브러리의 로그아웃 기능은 서버에 닿지 못하면 로그인 정보를 그대로 남겨 둔다.
+ *  그러면 로그아웃한 줄 알았던 기기에서 다음 사람이 비밀번호 없이 보관함을 열 수 있다.)
+ * 돌려주는 값: 이 브라우저에 로그인 정보가 남아 있지 않다고 확인했는가.
+ */
+async function dropLocalSession() {
+  let accessToken = "";
+  try {
+    accessToken = JSON.parse((await deviceKv.getItem(AUTH_STORAGE_KEY)) || "null")?.access_token || "";
+  } catch {
+    // 읽지 못해도 지우는 일은 계속한다
+  }
+  const removed = await Promise.all(["", "-code-verifier", "-user"].map((suffix) => deviceKv.removeItem(AUTH_STORAGE_KEY + suffix)));
+
+  // 서버에도 "이 기기의 로그인만 끝났다"고 알린다 (다른 기기의 로그인은 그대로 둔다).
+  // 답은 기다리지 않는다. 닿지 않아도 이 기기에는 이미 로그인 정보가 없다.
+  if (accessToken && navigator.onLine !== false) {
+    try {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), 5000);
+      fetch(`${String(config.supabaseUrl).replace(/\/+$/, "")}/auth/v1/logout?scope=local`, {
+        method: "POST",
+        headers: { apikey: config.supabaseAnonKey, Authorization: `Bearer ${accessToken}` },
+        signal: controller.signal,
+        keepalive: true,
+      }).catch(() => {});
+    } catch {
+      // 알리지 못해도 괜찮다
+    }
+  }
+  return removed.every(Boolean);
+}
+
+const LEFTOVER_MESSAGE =
+  "로그아웃했지만, 이 브라우저에 남은 자료를 다 지우지 못했습니다. 다른 사람과 함께 쓰는 기기라면 브라우저 설정에서 이 사이트의 자료를 지워 주세요.";
 
 const count = (n) => Number(n).toLocaleString("ko-KR");
 
@@ -292,7 +340,16 @@ function onSessionGone(userId = null) {
   if (app && (!userId || app.user.id === userId)) {
     leaveApp().then(() => showLogin("로그인이 풀렸습니다. 다시 로그인해 주세요."));
   }
-  writeJson(localStorage, LAST_USER_KEY, null);
+  writeLastUser(null);
+}
+
+/**
+ * 같은 브라우저의 다른 창에서 다른 계정으로 로그인했을 때: 이 창도 그 계정의 보관함으로 바꾼다.
+ * (기기 안 보관소는 계정마다 따로 있으므로 두 계정의 목록이 섞이지 않는다.)
+ */
+function onOtherUser(user) {
+  if (!user?.id || !app || app.user.id === user.id) return;
+  enterApp({ id: user.id, email: user.email || "" });
 }
 
 function onAuthEvent(event, session) {
@@ -300,7 +357,8 @@ function onAuthEvent(event, session) {
     // 사용자가 직접 로그아웃한 경우는 logout() 이 이미 정리했다.
     onSessionGone();
   } else if ((event === "SIGNED_IN" || event === "TOKEN_REFRESHED") && session?.user && app) {
-    if (app.user.id === session.user.id && ui.status.phase !== "idle" && ui.status.phase !== "syncing") app.sync.request();
+    if (app.user.id !== session.user.id) onOtherUser(session.user);
+    else if (ui.status.phase !== "idle" && ui.status.phase !== "syncing") app.sync.request();
   }
 }
 
@@ -319,20 +377,21 @@ async function logout() {
   if (!ok || !app) return;
   const store = app.store;
   els.settingsDialog.close();
+  // 같은 기기의 다른 창에도 알린다 (그 창도 로그인 화면으로 간다).
+  app.channel?.postMessage({ type: "signed-out" });
   await leaveApp();
-  writeJson(localStorage, LAST_USER_KEY, null);
+  show("boot");
+  els.bootText.textContent = "로그아웃하는 중…";
+  // 이 기기에서만 로그아웃한다. 다른 기기의 로그인은 그대로 둔다.
+  const [sessionGone, lastGone] = await Promise.all([dropLocalSession(), writeLastUser(null)]);
+  let storeGone = true;
   try {
     await store.destroy();
   } catch {
-    // 지우지 못해도 로그아웃은 계속한다
+    storeGone = false;
   }
-  try {
-    // 이 기기에서만 로그아웃한다. 다른 기기의 로그인은 그대로 둔다.
-    await client.auth.signOut({ scope: "local" });
-  } catch {
-    // 연결이 없어도 이 기기의 로그인 정보는 지워진다
-  }
-  showLogin();
+  // 지우지 못한 것이 있으면 조용히 넘어가지 않는다 (함께 쓰는 기기에서는 사용자가 알아야 한다).
+  showLogin(sessionGone && lastGone && storeGone ? "" : LEFTOVER_MESSAGE);
 }
 
 // ---------------------------------------------------------------- 작업 공간 열고 닫기
@@ -350,8 +409,8 @@ function enterApp(user) {
         els.bootText.textContent = "이 브라우저에서는 기기 안 보관소를 열 수 없습니다. 사생활 보호 창이 아닌 일반 창에서 열어 주세요.";
         return;
       }
-      writeJson(localStorage, LAST_USER_KEY, user);
-      const remote = createRemote(client);
+      writeLastUser(user);
+      const remote = createRemote(client, { userId: user.id, timeoutMs: config.requestTimeoutMs });
       const items = new Map();
       for (const item of await store.all()) items.set(item.id, item);
       const channel = "BroadcastChannel" in window ? new BroadcastChannel(`gaegol-storage:${user.id}`) : null;
@@ -363,6 +422,11 @@ function enterApp(user) {
           const { session, failed } = await loadSession();
           // 오류 없이 "로그인 정보 없음"이면 정말 풀린 것이다 (연결 문제와 구분).
           if (!session && !failed) setTimeout(() => onSessionGone(user.id), 0);
+          // 다른 창에서 다른 계정으로 바꿨다면 이 창의 목록을 그 계정으로 올리면 안 된다.
+          if (session && session.user?.id !== user.id) {
+            setTimeout(() => onOtherUser(session.user), 0);
+            return null;
+          }
           return session;
         },
         refreshSession: async () => {
@@ -386,8 +450,13 @@ function enterApp(user) {
       });
       app = { user, store, remote, items, channel, sync };
       if (channel) {
-        channel.onmessage = async () => {
+        channel.onmessage = async (event) => {
           if (!app || app.channel !== channel) return;
+          if (event.data?.type === "signed-out") {
+            // 다른 창에서 로그아웃했다 (또는 다시 로그인하려고 로그인 정보를 지웠다).
+            onSessionGone(user.id);
+            return;
+          }
           const all = await app.store.all();
           if (!app || app.channel !== channel) return;
           app.items = new Map(all.map((item) => [item.id, item]));
@@ -436,20 +505,50 @@ function resetUi() {
   els.sortSelect.value = "newest";
 }
 
-/** 이 기기에서 만든 변경을 적고, 화면을 고치고, 서버에 올리도록 알린다. */
+/** 기기 안 보관소에 적힌 변경을 화면과 다른 창에 알리고, 서버에 올리도록 알린다. */
+function announce(changed) {
+  for (const item of changed) app.items.set(item.id, item);
+  app.channel?.postMessage({ type: "changed" });
+  refresh();
+  app.sync.poke();
+}
+
+/** 이 기기에서 새로 만든 항목을 적는다. 적었으면 true. */
 async function commit(items) {
-  if (!app || !items.length) return false;
+  const current = app;
+  if (!current || !items.length) return false;
+  let written;
   try {
-    await app.store.putLocal(items);
+    written = await current.store.putLocal(items);
   } catch (error) {
     toast("기기에 저장하지 못했습니다. 저장 공간을 확인해 주세요.");
     return false;
   }
-  for (const item of items) app.items.set(item.id, item);
-  app.channel?.postMessage({ type: "changed" });
-  refresh();
-  app.sync.poke();
+  if (app !== current) return false;
+  announce(written);
   return true;
+}
+
+/**
+ * 있던 항목을 고친다. 화면이 들고 있는 사본이 아니라 기기 안 보관소에 지금 들어 있는 항목에
+ * '고칠 칸'만 덧입힌다 (js/core/store.js 의 patchLocal). 화면을 보는 사이 다른 기기의 변경이
+ * 들어와 있어도 그것을 옛 내용으로 덮어쓰지 않기 위해서다.
+ * changes: [{ id, patch }]
+ * 돌려주는 값: 실제로 바뀐 항목들. 적지 못했으면 null.
+ */
+async function commitPatches(changes) {
+  const current = app;
+  if (!current || !changes.length) return [];
+  let changed;
+  try {
+    changed = await current.store.patchLocal(changes);
+  } catch (error) {
+    toast("기기에 저장하지 못했습니다. 저장 공간을 확인해 주세요.");
+    return null;
+  }
+  if (app !== current) return null;
+  if (changed.length) announce(changed);
+  return changed;
 }
 
 function findByUrl(url, exceptId = null) {
@@ -835,27 +934,27 @@ function onListClick(event) {
 }
 
 async function toggleReading(item) {
-  const next = editItem(item, { isReading: !item.isReading }).item;
-  if (await commit([next])) toast(next.isReading ? "읽을거리에 넣었습니다." : "읽을거리에서 뺐습니다.", { duration: 2500 });
+  const on = !item.isReading;
+  const changed = await commitPatches([{ id: item.id, patch: (now) => (now.isReading === on ? null : { isReading: on }) }]);
+  if (changed?.length) toast(on ? "읽을거리에 넣었습니다." : "읽을거리에서 뺐습니다.", { duration: 2500 });
 }
 
 async function trashItems(ids) {
-  const items = ids.map((id) => app.items.get(id)).filter((item) => item && !item.deletedAt);
-  if (!items.length) return;
-  if (await commit(items.map((item) => trashItem(item)))) {
-    toast(items.length === 1 ? "지웠습니다." : `${count(items.length)}개를 지웠습니다.`, {
-      action: "실행 취소",
-      onAction: () => restoreItems(items.map((item) => item.id), { quiet: true }),
-    });
-  }
+  if (!app || !ids.length) return;
+  const deletedAt = new Date().toISOString();
+  const changed = await commitPatches(ids.map((id) => ({ id, patch: (now) => (now.deletedAt ? null : { deletedAt }) })));
+  if (!changed?.length) return;
+  toast(changed.length === 1 ? "지웠습니다." : `${count(changed.length)}개를 지웠습니다.`, {
+    action: "실행 취소",
+    onAction: () => restoreItems(changed.map((item) => item.id), { quiet: true }),
+  });
 }
 
 async function restoreItems(ids, { quiet = false } = {}) {
-  if (!app) return;
-  const items = ids.map((id) => app.items.get(id)).filter((item) => item && item.deletedAt);
-  if (!items.length) return;
-  if ((await commit(items.map((item) => restoreItem(item)))) && !quiet) {
-    toast(items.length === 1 ? "되살렸습니다." : `${count(items.length)}개를 되살렸습니다.`, { duration: 2500 });
+  if (!app || !ids.length) return;
+  const changed = await commitPatches(ids.map((id) => ({ id, patch: (now) => (now.deletedAt ? { deletedAt: null } : null) })));
+  if (changed?.length && !quiet) {
+    toast(changed.length === 1 ? "되살렸습니다." : `${count(changed.length)}개를 되살렸습니다.`, { duration: 2500 });
   }
 }
 
@@ -899,33 +998,29 @@ function renderBulk() {
   for (const button of [els.bulkMove, els.bulkReadOn, els.bulkReadOff, els.bulkDelete, els.bulkRestore]) button.disabled = n === 0;
 }
 
-function selectedItems() {
-  return [...ui.selected].map((id) => app.items.get(id)).filter(Boolean);
-}
-
 async function bulkMove() {
-  const items = selectedItems();
+  // 고른 항목의 식별자만 기억한다. 창이 떠 있는 사이 내용이 바뀔 수 있으므로 내용은 적을 때 다시 읽는다.
+  const ids = [...ui.selected];
   const value = await ask({
     title: "폴더 이동",
-    message: `${count(items.length)}개 항목을 옮깁니다. 비워 두면 폴더에서 꺼냅니다.`,
+    message: `${count(ids.length)}개 항목을 옮깁니다. 비워 두면 폴더에서 꺼냅니다.`,
     input: { label: "옮길 폴더", value: ui.scope.type === "folder" ? ui.scope.path : "", placeholder: "예: 개발/웹" },
     okText: "옮기기",
   });
   if (value === null || !app) return;
   const folder = cleanFolder(value);
-  const changed = items.filter((item) => item.folder !== folder).map((item) => editItem(item, { folder }).item);
   setSelecting(false);
-  if (changed.length && (await commit(changed))) {
+  const changed = await commitPatches(ids.map((id) => ({ id, patch: (now) => (now.folder === folder ? null : { folder }) })));
+  if (changed?.length) {
     toast(folder ? `${count(changed.length)}개를 '${folder}'(으)로 옮겼습니다.` : `${count(changed.length)}개를 폴더에서 꺼냈습니다.`);
   }
 }
 
 async function bulkReading(on) {
-  const changed = selectedItems()
-    .filter((item) => item.isReading !== on)
-    .map((item) => editItem(item, { isReading: on }).item);
+  const ids = [...ui.selected];
   setSelecting(false);
-  if (changed.length && (await commit(changed))) {
+  const changed = await commitPatches(ids.map((id) => ({ id, patch: (now) => (now.isReading === on ? null : { isReading: on }) })));
+  if (changed?.length) {
     toast(on ? `${count(changed.length)}개를 읽을거리에 넣었습니다.` : `${count(changed.length)}개를 읽을거리에서 뺐습니다.`);
   }
 }
@@ -943,10 +1038,19 @@ async function renameFolder() {
   if (value === null || !app) return;
   const to = cleanFolder(value);
   if (to === from) return;
-  const changed = inside.map((item) => editItem(item, { folder: [to, item.folder.slice(from.length + 1)].filter(Boolean).join("/") }).item);
+  // 창이 떠 있는 사이 목록이 바뀌었을 수 있으므로 지금 이 폴더에 있는 항목을 다시 고른다.
+  const ids = [...app.items.values()].filter((item) => !item.deletedAt && isInFolder(item.folder, from)).map((item) => item.id);
+  const changed = await commitPatches(
+    ids.map((id) => ({
+      id,
+      patch: (now) => (isInFolder(now.folder, from) ? { folder: [to, now.folder.slice(from.length + 1)].filter(Boolean).join("/") } : null),
+    })),
+  );
+  if (changed === null) return;
   ui.scope = to ? { type: "folder", path: to } : { type: "all" };
   ui.expanded.add(to);
-  if (await commit(changed)) toast(`${count(changed.length)}개 항목의 폴더를 바꿨습니다.`);
+  refresh();
+  if (changed.length) toast(`${count(changed.length)}개 항목의 폴더를 바꿨습니다.`);
 }
 
 // ---------------------------------------------------------------- 추가·고치기 창
@@ -971,9 +1075,34 @@ function showUrlError(message, existing = null) {
   }
 }
 
+/** 편집 창에 지금 적혀 있는 내용 */
+function readEditor() {
+  return {
+    url: els.editorUrl.value,
+    title: els.editorItemTitle.value,
+    folder: els.editorFolder.value,
+    tags: els.editorTags.value,
+    note: els.editorNote.value,
+    isReading: els.editorReading.checked,
+  };
+}
+
+/** 저장될 모양으로 다듬은 내용. 무엇이 바뀌었는지 견줄 때 쓴다. */
+function tidyFields(fields) {
+  const parsed = parseUserUrl(fields.url);
+  return {
+    url: parsed.ok ? parsed.url : String(fields.url),
+    title: cleanTitle(fields.title),
+    folder: cleanFolder(fields.folder),
+    tags: cleanTags(fields.tags).join("\n"),
+    note: cleanNote(fields.note),
+    isReading: Boolean(fields.isReading),
+  };
+}
+
 function openEditor({ item = null, draft = null, notice = "" }) {
   if (!app) return;
-  editing = { id: item ? item.id : null };
+  editing = { id: item ? item.id : null, shown: null };
   const scope = ui.scope;
   const source = item || {
     url: draft?.url || "",
@@ -995,6 +1124,7 @@ function openEditor({ item = null, draft = null, notice = "" }) {
   els.editorDelete.hidden = !item;
   els.editorCopy.hidden = !item;
   els.editorSave.disabled = false;
+  editing.shown = tidyFields(readEditor());
   showUrlError("");
   if (!els.editorDialog.open) els.editorDialog.showModal();
   if (!item && !source.url) els.editorUrl.focus();
@@ -1004,14 +1134,7 @@ function openEditor({ item = null, draft = null, notice = "" }) {
 async function onEditorSubmit(event) {
   event.preventDefault();
   if (!app || !editing) return;
-  const fields = {
-    url: els.editorUrl.value,
-    title: els.editorItemTitle.value,
-    folder: els.editorFolder.value,
-    tags: els.editorTags.value,
-    note: els.editorNote.value,
-    isReading: els.editorReading.checked,
-  };
+  const fields = readEditor();
   const parsed = parseUserUrl(fields.url);
   if (!parsed.ok) {
     showUrlError(URL_MESSAGES[parsed.reason] || URL_MESSAGES.invalid);
@@ -1024,19 +1147,42 @@ async function onEditorSubmit(event) {
     return;
   }
 
-  const base = editing.id ? app.items.get(editing.id) : null;
-  // 고치는 사이 다른 기기에서 지웠더라도, 지금 저장하면 되살린다.
-  const result = base ? editItem(base, { ...fields, deletedAt: null }) : createItem({ ...fields, source: "web" });
-  if (!result.ok) {
-    showUrlError(URL_MESSAGES[result.reason] || URL_MESSAGES.invalid);
+  if (!editing.id) {
+    const result = createItem({ ...fields, source: "web" });
+    if (!result.ok) {
+      showUrlError(URL_MESSAGES[result.reason] || URL_MESSAGES.invalid);
+      return;
+    }
+    els.editorSave.disabled = true;
+    const saved = await commit([result.item]);
+    els.editorSave.disabled = false;
+    if (!saved) return;
+    els.editorDialog.close();
+    toast("저장했습니다.", { duration: 2500 });
     return;
   }
+
+  // 이 창에서 실제로 바꾼 칸만 반영한다. 창을 열어 둔 사이 다른 기기에서 바꾼 나머지 칸은 그대로 둔다.
+  const tidy = tidyFields(fields);
+  const patch = {};
+  for (const key of Object.keys(tidy)) {
+    if (tidy[key] !== editing.shown[key]) patch[key] = fields[key];
+  }
   els.editorSave.disabled = true;
-  const saved = await commit([result.item]);
+  const changed = await commitPatches([
+    {
+      id: editing.id,
+      patch: (now) => {
+        // 고치는 사이 다른 기기에서 지웠더라도, 지금 저장하면 되살린다.
+        const next = now.deletedAt ? { ...patch, deletedAt: null } : patch;
+        return Object.keys(next).length ? next : null;
+      },
+    },
+  ]);
   els.editorSave.disabled = false;
-  if (!saved) return;
+  if (changed === null) return;
   els.editorDialog.close();
-  toast(base ? "고쳤습니다." : "저장했습니다.", { duration: 2500 });
+  if (changed.length) toast("고쳤습니다.", { duration: 2500 });
 }
 
 async function copyText(text) {
@@ -1064,6 +1210,7 @@ function renderStatus() {
   const pending = status.waiting + status.failed;
   let text = PHASE_TEXT[status.phase] || "";
   if (status.phase === "offline" && status.waiting) text = `오프라인 · 대기 ${count(status.waiting)}`;
+  if (status.phase === "idle" && status.waiting) text = `올릴 것 ${count(status.waiting)}`;
   if (status.phase === "idle" && status.failed) text = `올리지 못함 ${count(status.failed)}`;
   els.syncButton.dataset.phase = status.phase === "idle" && status.failed ? "error" : status.phase;
   els.syncText.textContent = text;
@@ -1128,12 +1275,10 @@ function renderSettingsSync() {
 async function relogin() {
   if (!app) return;
   // 이 기기의 목록과 아직 올리지 못한 변경은 남겨 둔 채 로그인 화면으로 간다.
+  app.channel?.postMessage({ type: "signed-out" });
   await leaveApp();
-  try {
-    await client.auth.signOut({ scope: "local" });
-  } catch {
-    // 로그인 화면으로 가는 데에는 지장이 없다
-  }
+  await writeLastUser(null);
+  await dropLocalSession();
   showLogin("다시 로그인해 주세요. 이 기기의 변경은 그대로 남아 있습니다.");
 }
 
@@ -1465,13 +1610,14 @@ async function boot() {
     return;
   }
   client = window.supabase.createClient(config.supabaseUrl, config.supabaseAnonKey, {
-    auth: { storageKey: AUTH_STORAGE_KEY, persistSession: true, autoRefreshToken: true, detectSessionInUrl: false },
+    // 로그인 정보는 기기 안 작은 보관함(IndexedDB)에 둔다. 이유는 js/core/device-kv.js 에 있다.
+    auth: { storage: deviceKv, storageKey: AUTH_STORAGE_KEY, persistSession: true, autoRefreshToken: true, detectSessionInUrl: false },
   });
   // 로그인 상태 알림 안에서 다른 로그인 기능을 바로 부르면 멈출 수 있어, 한 박자 늦춰 처리한다.
   client.auth.onAuthStateChange((event, session) => setTimeout(() => onAuthEvent(event, session), 0));
 
   // 전에 로그인한 기기라면 기기 안의 목록부터 바로 보여 준다 (오프라인에서도 열린다).
-  const last = readLastUser();
+  const last = await readLastUser();
   if (last) await enterApp(last);
 
   const { session, failed } = await loadSession();
@@ -1480,7 +1626,7 @@ async function boot() {
   } else if (!failed) {
     // 로그인 정보가 없다. 기기 안의 목록은 남겨 두고 로그인 화면으로 간다.
     await leaveApp();
-    writeJson(localStorage, LAST_USER_KEY, null);
+    writeLastUser(null);
     showLogin();
   } else if (!app) {
     showLogin("서버에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요.");

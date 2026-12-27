@@ -111,6 +111,102 @@ test("망가진 줄이 있어도 뒤의 즐겨찾기를 잃지 않는다", () =>
   assert.deepEqual(parseBookmarksHtml("그냥 글자 < 그리고 끝", NOW).entries, []);
 });
 
+test("따옴표가 어긋난 줄이 여러 번 나와도 그 사이의 즐겨찾기를 잃지 않는다", () => {
+  const lines = ["<DL><p>"];
+  const expected = [];
+  for (let n = 0; n < 40; n += 1) {
+    if (n % 10 === 3) {
+      // 따옴표 짝이 어긋난 줄 (작은따옴표, 큰따옴표 번갈아)
+      const broken = n % 20 === 3 ? `TITLE='it's'` : `TITLE="5" 모니터"`;
+      lines.push(`    <DT><A HREF="https://broken.example/${n}" ${broken}>깨진 줄 ${n}</A>`);
+      expected.push(`https://broken.example/${n}`);
+    } else {
+      lines.push(`    <DT><A HREF="https://good.example/${n}" ADD_DATE="1700000000" ICON="data:image/png;base64,AA>BB">글 > ${n}</A>`);
+      expected.push(`https://good.example/${n}`);
+    }
+  }
+  lines.push("</DL><p>");
+  const { entries } = parseBookmarksHtml(lines.join("\n"), NOW);
+  assert.deepEqual(entries.map((e) => e.url), expected);
+  assert.equal(entries[4].title, "글 > 4");
+
+  // 줄바꿈이 CRLF 인 파일(Windows)도 같다
+  const crlf = parseBookmarksHtml(lines.join("\r\n"), NOW);
+  assert.deepEqual(crlf.entries.map((e) => e.url), expected);
+
+  // 따옴표 안에 줄바꿈이 있어도, 다음 줄이 꼬리표로 시작하지 않으면 그대로 한 값으로 읽는다
+  const multiline = parseBookmarksHtml(`<DL><DT><A TITLE="두 줄\n  짜리 > 값" HREF="https://multi.example/">글</A></DL>`, NOW);
+  assert.deepEqual(multiline.entries.map((e) => e.url), ["https://multi.example/"]);
+});
+
+test("제목 안의 꾸밈 표시는 걷어 내고, 값 없는 속성이 섞여 있어도 읽는다", () => {
+  const html = `<DL><p>
+  <DT><A PRIVATE HREF="https://a.example/" FEED><b>굵은</b> 글 <i class="x">기울인</i> 글</A>
+  <DT><A HREF='https://b.example/' ADD_DATE=1700000000>작다 < 크다</A>
+  <DT><A HREF = "https://c.example/"   TAGS = "하나, 둘" >빈칸 섞인 속성</A>
+  <DT><A HREF=>값이 빠진 주소</A>
+  </DL>`;
+  const { entries } = parseBookmarksHtml(html, NOW);
+  assert.deepEqual(
+    entries.map((e) => [e.url, e.title, e.tags, e.createdAt]),
+    [
+      ["https://a.example/", "굵은 글 기울인 글", [], null],
+      ["https://b.example/", "작다 < 크다", [], "2023-11-14T22:13:20.000Z"],
+      ["https://c.example/", "빈칸 섞인 속성", ["하나", "둘"], null],
+      ["", "값이 빠진 주소", [], null],
+    ],
+  );
+});
+
+test("깨졌거나 꼬아 만든 큰 파일을 읽어도 멈추지 않는다", () => {
+  const timed = (text) => {
+    const started = Date.now();
+    const result = parseBookmarksHtml(text, NOW);
+    return { ms: Date.now() - started, entries: result.entries };
+  };
+  const LIMIT = 3000; // 고치기 전에는 아래 입력 하나에 수십 초에서 몇 분이 걸렸다
+
+  // `=` 없이 길게 이어진 글자가 든 꼬리표
+  const noEquals = timed(`<DL><DT><A ${"x".repeat(400000)}>하나</A><DT><A HREF="https://ok.example/">둘</A></DL>`);
+  assert.ok(noEquals.ms < LIMIT, `값 없는 긴 속성: ${noEquals.ms}ms`);
+  assert.deepEqual(noEquals.entries.map((e) => e.url), ["", "https://ok.example/"]);
+
+  // 닫히지 않는 꺾쇠가 줄줄이 든 제목
+  const openBrackets = timed(`<DL><DT><A HREF="https://ok.example/">${"<".repeat(400000)}</A></DL>`);
+  assert.ok(openBrackets.ms < LIMIT, `닫히지 않는 꺾쇠: ${openBrackets.ms}ms`);
+  assert.equal(openBrackets.entries.length, 1);
+  assert.equal(openBrackets.entries[0].title.length, 400000);
+
+  // 따옴표 짝이 어긋난 꼬리표가 줄줄이 이어지는 파일
+  const badQuotes = timed(`${"<'>'".repeat(150000)}<DT><A HREF="https://ok.example/">끝</A>`);
+  assert.ok(badQuotes.ms < LIMIT, `어긋난 따옴표: ${badQuotes.ms}ms`);
+
+  // 닫는 표시가 하나도 없는 파일
+  const neverClosed = timed(`<DL><DT><A HREF="https://ok.example/">${"<a ".repeat(200000)}`);
+  assert.ok(neverClosed.ms < LIMIT, `닫는 표시 없음: ${neverClosed.ms}ms`);
+
+  // 풀리지 않는 문자 표기가 줄줄이 든 제목
+  const entities = timed(`<DL><DT><A HREF="https://ok.example/">${"&amp".repeat(200000)}</A></DL>`);
+  assert.ok(entities.ms < LIMIT, `문자 표기: ${entities.ms}ms`);
+  assert.equal(entities.entries.length, 1);
+});
+
+test("내보내는 파일에는 웹 주소만 넣는다 (앱을 거치지 않고 들어온 줄 대비)", () => {
+  const good = createItem({ url: "https://ok.example/", title: "멀쩡한 글" }, NOW).item;
+  const items = [
+    good,
+    { ...good, id: "x1", url: "javascript:alert(1)", title: "누르면 실행되는 것" },
+    { ...good, id: "x2", url: "data:text/html,<script>alert(1)</script>", title: "글자로 된 쪽" },
+    { ...good, id: "x3", url: " https://space.example/", title: "앞에 빈칸" },
+    { ...good, id: "x4", url: "HTTP://UPPER.example/", title: "대문자 주소" },
+    { ...good, id: "x5", url: undefined, title: "주소 없음" },
+  ];
+  const html = buildBookmarksHtml(items);
+  assert.ok(!/javascript:|data:text/i.test(html));
+  const hrefs = [...html.matchAll(/HREF="([^"]*)"/g)].map((m) => m[1]);
+  assert.deepEqual(hrefs, ["https://ok.example/", "HTTP://UPPER.example/"]);
+});
+
 test("가져오기 준비: 겹치는 주소와 웹 주소가 아닌 것을 뺀다", () => {
   const { entries } = parseBookmarksHtml(EDGE, NOW);
   const existing = [

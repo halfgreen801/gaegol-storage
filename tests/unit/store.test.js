@@ -141,6 +141,127 @@ test("서버에 없는 항목은 휴지통으로 옮긴다 (올릴 것과 이미
   assert.equal((await store.get(alreadyGone.id)).deletedAt, iso(T0));
 });
 
+test("고치기: 화면의 옛 사본이 아니라 지금 들어 있는 항목에 고칠 칸만 덧입힌다", async () => {
+  const store = await fresh();
+  const a = make("https://a.example/");
+  await store.applyRemote([serverRow(a, 1)]);
+  // 화면이 옛 내용을 보여 주는 사이, 다른 기기(시계가 90초 앞섬)가 제목을 바꾼 줄이 들어온다
+  const renamed = editItem(a, { title: "폰에서 바꾼 제목", folder: "폰/폴더" }, T0 + 90000).item;
+  await store.applyRemote([serverRow(renamed, 2)]);
+
+  // 이 기기의 시계로는 아직 T0+5초. 읽을거리 표시만 켠다.
+  const [saved] = await store.patchLocal([{ id: a.id, patch: { isReading: true } }], T0 + 5000);
+  assert.equal(saved.title, "폰에서 바꾼 제목", "다른 기기의 변경을 옛 내용으로 덮지 않는다");
+  assert.equal(saved.folder, "폰/폴더");
+  assert.equal(saved.isReading, true);
+  assert.equal(saved.dirty, 1);
+  assert.equal(saved.rev, 2);
+  assert.ok(Date.parse(saved.editedAt) > Date.parse(renamed.editedAt), "고친 시각은 항상 들어 있던 것보다 뒤다 (서버가 받아 준다)");
+  assert.deepEqual(await store.get(a.id), saved);
+});
+
+test("고치기: 지운 항목은 건드리지 않고, 고칠 것이 없으면 그대로 둔다", async () => {
+  const store = await fresh();
+  const live = make("https://a.example/");
+  const gone = make("https://b.example/");
+  await store.applyRemote([serverRow(live, 1), serverRow({ ...gone, deletedAt: iso(T0 + 10) }, 2)]);
+
+  const changed = await store.patchLocal(
+    [
+      { id: live.id, patch: (now) => (now.folder === "새 폴더" ? null : { folder: "새 폴더" }) },
+      { id: gone.id, patch: { folder: "새 폴더" } },
+      { id: "없는-식별자", patch: { folder: "새 폴더" } },
+      { id: live.id, patch: () => null },
+    ],
+    T0 + 1000,
+  );
+  assert.deepEqual(changed.map((i) => i.id), [live.id]);
+  assert.equal((await store.get(gone.id)).folder, "", "다른 기기에서 지운 항목은 되살아나지 않는다");
+  assert.equal((await store.get(gone.id)).dirty, 0);
+
+  // 이미 같은 값이면 다시 적지 않는다 (불필요하게 올리지 않는다)
+  const again = await store.patchLocal([{ id: live.id, patch: (now) => (now.folder === "새 폴더" ? null : { folder: "새 폴더" }) }], T0 + 2000);
+  assert.deepEqual(again, []);
+
+  // 되살리기는 deletedAt 을 직접 넣어서 한다
+  const [back] = await store.patchLocal([{ id: gone.id, patch: { deletedAt: null } }], T0 + 3000);
+  assert.equal(back.deletedAt, null);
+  assert.equal(back.dirty, 1);
+
+  // 주소가 잘못된 고치기는 적지 않는다
+  assert.deepEqual(await store.patchLocal([{ id: live.id, patch: { url: "javascript:alert(1)" } }], T0 + 4000), []);
+  assert.equal((await store.get(live.id)).url, "https://a.example/");
+});
+
+test("새 항목 적기: 같은 식별자가 이미 있으면 고친 시각이 뒤로 가지 않는다", async () => {
+  const store = await fresh();
+  const a = make("https://a.example/", T0 + 60000);
+  await store.applyRemote([serverRow(a, 5)]);
+  const stale = { ...make("https://a.example/", T0), id: a.id, title: "옛 사본" };
+  const [written] = await store.putLocal([stale]);
+  assert.ok(Date.parse(written.editedAt) > Date.parse(a.editedAt));
+  assert.equal(written.rev, 5);
+  assert.equal(written.dirty, 1);
+});
+
+test("받은 줄 반영: 늦게 도착한 옛 답은 더 새로 알고 있는 줄을 덮지 않는다", async () => {
+  const store = await fresh();
+  const a = make("https://a.example/");
+  const v2 = editItem(a, { title: "둘째 판" }, T0 + 1000).item;
+  const v3 = editItem(v2, { title: "셋째 판" }, T0 + 2000).item;
+  await store.applyRemote([serverRow(v3, 12)]);
+
+  // 같은 기기의 다른 창이 먼저 보냈던 요청의 답(번호 10)이 뒤늦게 도착
+  assert.deepEqual(await store.applyRemote([serverRow(v2, 10)]), []);
+  assert.equal((await store.get(a.id)).title, "셋째 판");
+  assert.equal(await store.getMeta("cursor"), 12);
+
+  // '전체 다시 맞추기'에서는 서버의 줄을 번호와 상관없이 믿는다 (서버를 예전 상태로 되돌린 경우)
+  const changed = await store.applyRemote([serverRow(v2, 10)], { full: true });
+  assert.equal(changed.length, 1);
+  assert.equal((await store.get(a.id)).title, "둘째 판");
+});
+
+test("받은 줄 반영: 번호가 같아도 저장된 때가 다르면 다른 줄로 본다", async () => {
+  const store = await fresh();
+  const a = make("https://a.example/");
+  await store.applyRemote([serverRow(a, 4)]);
+  const other = editItem(a, { title: "되돌린 서버에서 새로 쓴 줄" }, T0 + 500).item;
+  const changed = await store.applyRemote([serverRow(other, 4, { updated_at: iso(T0 + 777) })]);
+  assert.equal(changed.length, 1);
+  assert.equal((await store.get(a.id)).title, "되돌린 서버에서 새로 쓴 줄");
+});
+
+test("서버가 받지 않은 항목 정리: 서버가 더 나중이면 서버 것, 아니면 올릴 것으로 남긴다", async () => {
+  const store = await fresh();
+  const [a, b, c, d] = ["a", "b", "c", "d"].map((n) => make(`https://${n}.example/`));
+  await store.applyRemote([serverRow(a, 1), serverRow(b, 2), serverRow(c, 3), serverRow(d, 4)]);
+  const mine = await store.patchLocal([a, b, c, d].map((item) => ({ id: item.id, patch: { title: "내가 고침" } })), T0 + 1000);
+  assert.deepEqual((await store.stillWaiting(mine)).map((i) => i.id), [a.id, b.id, c.id, d.id]);
+
+  // d 는 올린 뒤에 이 기기에서 또 고쳤다
+  await store.patchLocal([{ id: d.id, patch: { title: "또 고침" } }], T0 + 2000);
+  assert.deepEqual((await store.stillWaiting(mine)).map((i) => i.id), [a.id, b.id, c.id]);
+
+  const rows = [
+    // a: 서버에 더 나중 수정이 있다 → 서버 것으로
+    serverRow(editItem(a, { title: "서버가 더 나중" }, T0 + 5000).item, 9),
+    // b: 서버 것이 더 오래됐는데도 거절됐다 (이 기기 시계가 많이 앞선 경우) → 올릴 것으로 남긴다
+    serverRow(b, 8),
+    // c: 서버에 줄이 없다 (그래서 여기에 넣지 않는다) → 올리지 못한 항목으로 표시한다
+    // d: 서버에 더 나중 수정이 있지만, 이 기기에서 그 뒤에 또 고쳤다 → 건드리지 않는다
+    serverRow(editItem(d, { title: "서버의 d" }, T0 + 9000).item, 7),
+  ];
+  const changed = await store.resolveRejected(mine, rows);
+  const [sa, sb, sc, sd] = await Promise.all([a, b, c, d].map((item) => store.get(item.id)));
+  assert.deepEqual([sa.title, sa.dirty, sa.rev], ["서버가 더 나중", 0, 9]);
+  assert.deepEqual([sb.title, sb.dirty, sb.rev], ["내가 고침", 1, 8]);
+  assert.deepEqual([sc.title, sc.dirty, Boolean(sc.syncError)], ["내가 고침", 1, true]);
+  assert.deepEqual([sd.title, sd.dirty], ["또 고침", 1], "그 뒤에 또 고친 항목은 건드리지 않는다");
+  assert.deepEqual(changed.map((i) => i.id).sort(), [a.id, b.id, c.id].sort());
+  assert.deepEqual(await store.countPending(), { waiting: 2, failed: 1 });
+});
+
 test("묶음 중간에 실패하면 전부 되돌린다", async () => {
   const store = await fresh();
   const a = make("https://a.example/");

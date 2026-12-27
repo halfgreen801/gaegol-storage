@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 
-import { createItem } from "../../js/core/model.js";
+import { createItem, toRow } from "../../js/core/model.js";
 import { openStore } from "../../js/core/store.js";
 import { RemoteError } from "../../js/core/sync.js";
 import { createSyncController } from "../../js/sync-controller.js";
@@ -93,7 +93,7 @@ test("연결이 없으면 서버를 부르지 않고, 연결되면 바로 올린
   win.navigator.onLine = false;
   await add("https://a.example/");
   await controller.start();
-  assert.deepEqual(server.calls, { pull: 0, push: 0 });
+  assert.deepEqual(server.calls, { pull: 0, push: 0, fetch: 0 });
   assert.equal(controller.status.phase, "offline");
   assert.equal(controller.status.waiting, 1);
 
@@ -163,12 +163,45 @@ test("새 로그인 정보를 받지 못하면: 연결 문제는 '오프라인',
   assert.equal(seen.refreshes, before + 1);
 });
 
+test("새 로그인 정보를 받는 일이 끝나지 않으면 기다리지 않고 '오프라인'으로 알린다", async (t) => {
+  const { server, hooks, controller } = await setup(t, { sessionWaitMs: 40 });
+  server.fail(new RemoteError("auth", "로그인이 필요합니다", { status: 401, code: "PGRST303" }));
+  hooks.refresh = () => new Promise(() => {});
+  const started = Date.now();
+  const result = await controller.start();
+  assert.equal(result.outcome, "failed");
+  assert.ok(Date.now() - started < 1000);
+  assert.equal(controller.status.phase, "offline");
+});
+
+test("맞추기가 도중에 실패해도, 그때까지 받은 것은 화면에 알린다", async (t) => {
+  const { server, seen, controller, add } = await setup(t);
+  // 서버에는 다른 기기가 올린 줄이 있고, 이 기기에는 올릴 것이 하나 있다
+  const other = createItem({ url: "https://other.example/", title: "다른 기기에서" }).item;
+  await server.remote().push([toRow(other)]);
+  server.calls = { pull: 0, push: 0, fetch: 0 };
+  await add("https://mine.example/");
+  // 받기 두 번(줄 받기, 끝 확인)은 되고, 그다음 올리기에서 연결이 끊긴다
+  server.failNext.push(null, null, new RemoteError("network", "서버에 연결하지 못했습니다"));
+
+  const result = await controller.start();
+  assert.equal(result.outcome, "failed");
+  assert.equal(controller.status.phase, "offline");
+  assert.deepEqual(server.calls, { pull: 2, push: 1, fetch: 0 });
+  assert.deepEqual(seen.changed.map((item) => item.title), ["다른 기기에서"], "실패했어도 받은 줄은 화면에 알렸다");
+  assert.equal(controller.status.waiting, 1);
+
+  // 연결이 돌아오면 올릴 것이 올라간다
+  assert.equal((await controller.request()).outcome, "done");
+  assert.equal(server.rows.size, 2);
+});
+
 test("로그인 정보를 확인하지 못하면(연결 안 됨) 서버를 부르지 않는다", async (t) => {
   const { server, hooks, controller } = await setup(t);
   hooks.session = null;
   await controller.start();
   assert.equal(controller.status.phase, "offline");
-  assert.deepEqual(server.calls, { pull: 0, push: 0 });
+  assert.deepEqual(server.calls, { pull: 0, push: 0, fetch: 0 });
 });
 
 test("로그인 확인이 오래 걸리면 기다리지 않고 '오프라인'으로 알린다", async (t) => {
@@ -180,7 +213,7 @@ test("로그인 확인이 오래 걸리면 기다리지 않고 '오프라인'으
   assert.equal(result.outcome, "failed");
   assert.ok(Date.now() - started < 1000);
   assert.equal(controller.status.phase, "offline");
-  assert.deepEqual(server.calls, { pull: 0, push: 0 });
+  assert.deepEqual(server.calls, { pull: 0, push: 0, fetch: 0 });
 
   // 뒤늦게 확인이 끝나면 다음 번에는 정상으로 맞춘다
   release({ user: { id: "user-1" } });
@@ -238,12 +271,12 @@ test("다른 창이 맞추는 중이면 미루고, '전체 다시 맞추기' 같
   };
   const { server, store, controller, add } = await setup(t, { win: fakeWindow({ locks }), lockName: "lock-1" });
   // 서버에는 없고 이 기기에만 남아 있는(이미 올린 적 있는) 항목: 전체 다시 맞추기에서만 휴지통으로 간다
-  const ghost = { ...(await add("https://ghost.example/")), dirty: 0, rev: 7 };
-  await store.putLocal([ghost]);
+  const ghost = createItem({ url: "https://ghost.example/" }).item;
+  await store.applyRemote([{ ...toRow(ghost), rev: 7, updated_at: ghost.editedAt }]);
 
   const first = await controller.request({ full: true });
   assert.deepEqual(first, { outcome: "busy", stats: null });
-  assert.deepEqual(server.calls, { pull: 0, push: 0 });
+  assert.deepEqual(server.calls, { pull: 0, push: 0, fetch: 0 });
 
   busy = false;
   const second = await controller.request();

@@ -2,7 +2,7 @@
 // 항목과 "서버에서 어디까지 받았는지"를 같은 보관소에 둔다. 브라우저가 보관소를
 // 통째로 비우더라도 둘이 함께 사라져서, 다음에 처음부터 다시 받게 된다.
 
-import { fromRow, toIso } from "./model.js";
+import { editItem, fromRow, nextEditedAt, toIso } from "./model.js";
 
 const ITEMS = "items";
 const META = "meta";
@@ -92,12 +92,55 @@ function makeStore(db, idb, userId) {
       return request(db.transaction(ITEMS).objectStore(ITEMS).get(id));
     },
 
-    /** 이 기기에서 만들거나 고친 항목을 적는다. 항목은 이미 dirty 표시가 된 상태로 받는다. */
+    /**
+     * 이 기기에서 새로 만든 항목을 적는다. 항목은 이미 dirty 표시가 된 상태로 받는다.
+     * (있던 항목을 고칠 때는 patchLocal 을 쓴다.)
+     * 돌려주는 값: 실제로 적은 항목들
+     */
     putLocal(items) {
       return write([ITEMS], async (tx) => {
         const store = tx.objectStore(ITEMS);
-        for (const item of items) store.put(item);
-        return items;
+        const written = [];
+        for (const item of items) {
+          const stored = await request(store.get(item.id));
+          // 같은 식별자의 항목이 이미 있으면 그것을 고친 것으로 다뤄, 수정 시각이 뒤로 가지 않게 한다.
+          const next = stored
+            ? { ...item, rev: stored.rev, updatedAt: stored.updatedAt, editedAt: nextEditedAt(stored.editedAt, Date.parse(item.editedAt) || 0) }
+            : item;
+          store.put(next);
+          written.push(next);
+        }
+        return written;
+      });
+    },
+
+    /**
+     * 이 기기에서 고친 내용을 적는다. 화면이 들고 있던 사본이 아니라, 보관소에 지금 들어 있는
+     * 항목에 '고칠 칸'만 덧입힌다. 화면을 보는 사이 다른 기기의 변경이 들어와 있어도 그 변경을
+     * 옛 내용으로 덮어쓰지 않고, 수정 시각도 항상 지금 들어 있는 것보다 뒤가 된다.
+     *
+     * changes: [{ id, patch }]
+     *   patch 는 고칠 칸들, 또는 (지금 들어 있는 항목) => 고칠 칸들 | null 인 함수.
+     *   null 이면 그 항목은 건드리지 않는다.
+     * 지운 항목은 건드리지 않는다. 되살리거나 지우려면 patch 에 deletedAt 을 넣는다.
+     * 돌려주는 값: 실제로 바뀐 항목들
+     */
+    patchLocal(changes, nowMs = Date.now()) {
+      return write([ITEMS], async (tx) => {
+        const store = tx.objectStore(ITEMS);
+        const changed = [];
+        for (const change of changes) {
+          const stored = await request(store.get(change.id));
+          if (!stored) continue;
+          const patch = typeof change.patch === "function" ? change.patch(stored) : change.patch;
+          if (!patch) continue;
+          if (stored.deletedAt && !("deletedAt" in patch)) continue;
+          const result = editItem(stored, patch, nowMs);
+          if (!result.ok) continue;
+          store.put(result.item);
+          changed.push(result.item);
+        }
+        return changed;
       });
     },
 
@@ -117,9 +160,10 @@ function makeStore(db, idb, userId) {
     /**
      * 서버에서 받은 줄을 반영하고, 어디까지 받았는지(cursor)를 같은 묶음 안에서 올린다.
      * 이 기기에서 더 나중에 고친 항목은 덮어쓰지 않는다.
+     * full: '전체 다시 맞추기' 중이다. 서버의 줄을 번호와 상관없이 그대로 믿는다.
      * 돌려주는 값: 실제로 바뀐 항목들
      */
-    applyRemote(rows) {
+    applyRemote(rows, { full = false } = {}) {
       return write([ITEMS, META], async (tx) => {
         const store = tx.objectStore(ITEMS);
         const meta = tx.objectStore(META);
@@ -129,7 +173,9 @@ function makeStore(db, idb, userId) {
           const remote = fromRow(row);
           if (remote.rev > maxRev) maxRev = remote.rev;
           const local = await request(store.get(remote.id));
-          if (local && !local.dirty && local.rev === remote.rev) continue;
+          // 이미 더 새 번호의 줄을 알고 있다. 늦게 도착한 옛 답이므로 버린다.
+          if (local && !full && remote.rev < local.rev) continue;
+          if (local && !local.dirty && local.rev === remote.rev && local.updatedAt === remote.updatedAt) continue;
           if (local && local.dirty && Date.parse(remote.editedAt) < Date.parse(local.editedAt)) {
             if (local.rev !== remote.rev) {
               const kept = { ...local, rev: remote.rev };
@@ -173,6 +219,53 @@ function makeStore(db, idb, userId) {
                   editedAt: toIso(row.edited_at) || local.editedAt,
                 }
               : { ...local, rev };
+          store.put(next);
+          changed.push(next);
+        }
+        return changed;
+      });
+    },
+
+    /** 올렸던 항목들 가운데, 그 뒤로 바뀌지 않은 채 아직 '올릴 것'으로 남아 있는 것 */
+    async stillWaiting(sent) {
+      const tx = db.transaction(ITEMS);
+      const store = tx.objectStore(ITEMS);
+      const waiting = [];
+      for (const before of sent) {
+        const local = await request(store.get(before.id));
+        if (local && local.dirty && local.editedAt === before.editedAt) waiting.push(before);
+      }
+      return waiting;
+    },
+
+    /**
+     * 서버가 "더 나중 수정이 이미 있다"며 받지 않았는데, 받기로도 정리되지 않은 항목을 정리한다.
+     * sent: 올렸던 시점의 항목들, rows: 그 항목들에 대해 서버가 지금 갖고 있는 줄들.
+     * - 서버의 줄이 더 나중 수정이면 서버의 줄로 바꾼다 (나중에 고친 쪽 우선).
+     * - 서버의 줄이 더 오래됐는데도 거절됐다면 이 기기의 시계가 많이 앞서 있는 것이다.
+     *   서버가 시각을 바로잡아 받아 줄 때까지 '올릴 것'으로 남긴다.
+     * - 서버에 그 줄이 없으면 올리지 못한 항목으로 표시한다.
+     * 올린 뒤 이 기기에서 또 고친 항목은 건드리지 않는다.
+     * 돌려주는 값: 실제로 바뀐 항목들
+     */
+    resolveRejected(sent, rows) {
+      const byId = new Map(rows.map((row) => [row.id, row]));
+      return write([ITEMS], async (tx) => {
+        const store = tx.objectStore(ITEMS);
+        const changed = [];
+        for (const before of sent) {
+          const local = await request(store.get(before.id));
+          if (!local || !local.dirty || local.editedAt !== before.editedAt) continue;
+          const row = byId.get(before.id);
+          let next;
+          if (!row) {
+            next = { ...local, syncError: "서버가 이 항목을 받지 않았습니다" };
+          } else {
+            const remote = fromRow(row);
+            if (Date.parse(remote.editedAt) >= Date.parse(local.editedAt)) next = remote;
+            else if (local.rev !== remote.rev) next = { ...local, rev: remote.rev };
+            else continue;
+          }
           store.put(next);
           changed.push(next);
         }

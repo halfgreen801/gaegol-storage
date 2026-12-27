@@ -50,11 +50,15 @@ function verifyJwt(token, secret) {
 /**
  * pool: 시험용 데이터베이스
  * users: [{ id, email, password }]
+ * config: 앱 설정(config.js)에 더 넣을 값 (예: { requestTimeoutMs: 1500 })
  * 결과: { url, anonKey, state, close() }
- *   state.rest: 'ok' | 'down'(연결 끊김) | 'unauthorized-once'(다음 한 번 401) — 시험이 바꿔 가며 쓴다
+ *   state.rest: 시험이 바꿔 가며 쓴다
+ *     'ok' | 'down'(연결 끊김) | 'push-down'(받기는 되고 올리기만 끊김) | 'hang'(답을 하지 않음)
+ *     | 'unauthorized-once'(다음 한 번 401) | 'unauthorized'(계속 401)
+ *   state.auth: 'ok' | 'down'(로그인 통로 연결 끊김)
  *   state.log: 받은 요청 기록
  */
-export async function startServer({ pool, users, tokenSeconds = 3600 }) {
+export async function startServer({ pool, users, tokenSeconds = 3600, config = {} }) {
   const secret = randomBytes(24).toString("hex");
   const anonKey = signJwt({ role: "anon", iss: "test", exp: Math.floor(Date.now() / 1000) + 86400 }, secret);
   const refreshTokens = new Map();
@@ -141,10 +145,12 @@ export async function startServer({ pool, users, tokenSeconds = 3600 }) {
   }
 
   async function handleData(req, res, url) {
-    if (state.rest === "down") {
+    if (state.rest === "down" || (state.rest === "push-down" && req.method === "POST")) {
       req.socket.destroy();
       return;
     }
+    // 답을 하지 않고 붙잡아 둔다 (끊지도 않는다). 서버를 닫을 때 함께 정리된다.
+    if (state.rest === "hang") return;
     if (!req.headers.apikey) return send(res, 401, { message: "No API key found in request" });
     const token = (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
     const claims = verifyJwt(token, secret);
@@ -152,8 +158,8 @@ export async function startServer({ pool, users, tokenSeconds = 3600 }) {
     if (claims.exp && claims.exp < Date.now() / 1000) {
       return send(res, 401, { code: "PGRST303", message: "JWT expired", details: null, hint: null });
     }
-    if (state.rest === "unauthorized-once") {
-      state.rest = "ok";
+    if (state.rest === "unauthorized-once" || state.rest === "unauthorized") {
+      if (state.rest === "unauthorized-once") state.rest = "ok";
       return send(res, 401, { code: "PGRST303", message: "JWT expired", details: null, hint: null });
     }
     const body = req.method === "POST" ? await readBody(req) : null;
@@ -175,7 +181,8 @@ export async function startServer({ pool, users, tokenSeconds = 3600 }) {
     if (path === "") path = "index.html";
     if (path === "config.js") {
       res.writeHead(200, { "content-type": TYPES[".js"], "cache-control": "no-store" });
-      return res.end(`window.GAEGOL_STORAGE_CONFIG = { supabaseUrl: location.origin, supabaseAnonKey: ${JSON.stringify(anonKey)} };\n`);
+      const extra = JSON.stringify(config);
+      return res.end(`window.GAEGOL_STORAGE_CONFIG = { ...${extra}, supabaseUrl: location.origin, supabaseAnonKey: ${JSON.stringify(anonKey)} };\n`);
     }
     if (normalize(path).startsWith("..") || !SERVED.some((pattern) => pattern.test(path))) {
       res.writeHead(404, { "content-type": "text/plain" });

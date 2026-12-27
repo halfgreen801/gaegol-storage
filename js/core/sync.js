@@ -12,6 +12,7 @@ import { findProblem, toRow } from "./model.js";
 
 export const PULL_PAGE = 500;
 export const PUSH_BATCH = 100;
+export const FETCH_BATCH = 50;
 
 /**
  * 서버와 주고받다 생긴 문제.
@@ -28,7 +29,8 @@ export class RemoteError extends Error {
   }
 }
 
-async function pullAll(store, remote, from, stats, seen) {
+async function pullAll(ctx, from) {
+  const { store, remote, stats } = ctx;
   let cursor = from;
   for (;;) {
     const rows = await remote.pull(cursor, PULL_PAGE);
@@ -37,20 +39,23 @@ async function pullAll(store, remote, from, stats, seen) {
     if (!(last > cursor)) {
       throw new RemoteError("server", "서버가 보낸 순서 번호가 올바르지 않습니다");
     }
-    const changed = await store.applyRemote(rows);
+    ctx.note(await store.applyRemote(rows, { full: ctx.full }));
     stats.pulled += rows.length;
-    stats.changed.push(...changed);
-    if (seen) for (const row of rows) seen.add(row.id);
+    if (ctx.seen) {
+      for (const row of rows) ctx.seen.add(row.id);
+      if (last > ctx.maxRev) ctx.maxRev = last;
+    }
     cursor = last;
   }
 }
 
-async function pushRows(store, remote, batch, stats) {
+async function pushRows(ctx, batch) {
+  const { store, remote, stats } = ctx;
   const sendable = [];
   for (const item of batch) {
     const problem = findProblem(item);
     if (problem) {
-      stats.changed.push(...(await store.markFailed(item, problem)));
+      ctx.note(await store.markFailed(item, problem));
       stats.failed += 1;
     } else {
       sendable.push(item);
@@ -65,45 +70,84 @@ async function pushRows(store, remote, batch, stats) {
     if (!(error instanceof RemoteError) || error.kind !== "data") throw error;
     // 묶음 가운데 한 줄만 문제여도 묶음 전체가 거절된다. 하나씩 다시 보내 문제의 줄을 가려낸다.
     if (sendable.length === 1) {
-      stats.changed.push(...(await store.markFailed(sendable[0], error.message)));
+      ctx.note(await store.markFailed(sendable[0], error.message));
       stats.failed += 1;
       return;
     }
-    for (const item of sendable) await pushRows(store, remote, [item], stats);
+    for (const item of sendable) await pushRows(ctx, [item]);
     return;
   }
-  stats.changed.push(...(await store.markPushed(sendable, accepted)));
+  ctx.note(await store.markPushed(sendable, accepted));
   stats.pushed += accepted.length;
-  // 서버가 더 나중 수정을 이미 갖고 있어 받아들이지 않은 줄. 바로 뒤의 받기에서 정리된다.
-  stats.superseded += sendable.length - accepted.length;
+  // 서버가 더 나중 수정을 이미 갖고 있어 받아들이지 않은 줄. 뒤에서 정리한다.
+  const taken = new Set(accepted.map((row) => row.id));
+  for (const item of sendable) {
+    if (!taken.has(item.id)) ctx.rejected.push(item);
+  }
+  stats.superseded = ctx.rejected.length;
+}
+
+/**
+ * 서버가 받지 않은 줄을 정리한다. 대부분은 바로 앞의 받기에서 서버의 더 새 줄이 들어와
+ * 이미 정리됐다. 그래도 '올릴 것'으로 남아 있는 것만 서버의 지금 줄을 따로 받아 맞춘다.
+ * (이 절차가 없으면 그런 항목은 올리기와 거절을 끝없이 되풀이한다.)
+ */
+async function settleRejected(ctx) {
+  const { store, remote } = ctx;
+  const waiting = await store.stillWaiting(ctx.rejected);
+  for (let i = 0; i < waiting.length; i += FETCH_BATCH) {
+    const part = waiting.slice(i, i + FETCH_BATCH);
+    const rows = await remote.fetch(part.map((item) => item.id));
+    ctx.note(await store.resolveRejected(part, rows));
+  }
 }
 
 /**
  * 한 번 맞춘다: 받기 → 올리기 → (올린 것이 있으면) 다시 받기.
  * full: 서버의 전체 목록을 처음부터 다시 받고, 서버에 없는 항목을 휴지통으로 옮긴다.
  * includeFailed: 전에 거절당한 항목도 다시 올려 본다.
+ * onChanged(항목들): 기기 안 보관소에 무언가 적을 때마다 바로 부른다. 맞추기가 중간에
+ *   실패해도 그때까지 적힌 것은 화면에 나타나야 하기 때문이다.
  * 결과: { pulled, pushed, superseded, failed, trashed, changed: 바뀐 항목들 }
  */
-export async function syncOnce({ store, remote, full = false, includeFailed = false, nowMs = Date.now() }) {
+export async function syncOnce({ store, remote, full = false, includeFailed = false, nowMs = Date.now(), onChanged = null }) {
   const stats = { pulled: 0, pushed: 0, superseded: 0, failed: 0, trashed: 0, changed: [] };
+  const ctx = {
+    store,
+    remote,
+    stats,
+    full,
+    seen: full ? new Set() : null,
+    maxRev: 0,
+    rejected: [],
+    note(items) {
+      if (!items.length) return;
+      stats.changed.push(...items);
+      if (onChanged) onChanged(items);
+    },
+  };
 
   const cursor = full ? 0 : Number(await store.getMeta("cursor")) || 0;
-  const seen = full ? new Set() : null;
-  await pullAll(store, remote, cursor, stats, seen);
+  await pullAll(ctx, cursor);
   if (full) {
-    const trashed = await store.trashMissing(seen, new Date(nowMs).toISOString());
+    const trashed = await store.trashMissing(ctx.seen, new Date(nowMs).toISOString());
     stats.trashed = trashed.length;
-    stats.changed.push(...trashed);
+    ctx.note(trashed);
+    // 서버를 예전 상태로 되돌린 뒤라면 번호가 뒤로 갔을 수 있다. 방금 본 것에 맞춘다.
+    await store.setMeta("cursor", ctx.maxRev);
+    ctx.full = false;
+    ctx.seen = null;
   }
 
   const dirty = await store.getDirty({ includeFailed });
   for (let i = 0; i < dirty.length; i += PUSH_BATCH) {
-    await pushRows(store, remote, dirty.slice(i, i + PUSH_BATCH), stats);
+    await pushRows(ctx, dirty.slice(i, i + PUSH_BATCH));
   }
 
-  if (stats.pushed || stats.superseded) {
-    await pullAll(store, remote, Number(await store.getMeta("cursor")) || 0, stats, null);
+  if (stats.pushed || ctx.rejected.length) {
+    await pullAll(ctx, Number(await store.getMeta("cursor")) || 0);
   }
+  if (ctx.rejected.length) await settleRejected(ctx);
 
   await store.setMeta("lastSyncAt", new Date(nowMs).toISOString());
   return stats;
