@@ -314,6 +314,109 @@ test("잠금 번호: 확인값을 정해진 줄 하나에 적고, 바꾸면 어�
   store.close();
 });
 
+test("잠금 번호, 처음 정하기(first): 적는 순간에 쓰이는 번호가 없을 때만 적는다", async () => {
+  const store = await fresh();
+  const mine = await makeVerifier("1234", QUICK);
+  const theirs = await makeVerifier("5678", QUICK);
+  const pinRows = (written) => written.locks.filter((row) => row.kind === "pin");
+
+  // 아무 번호도 없으면 적는다
+  let written = await store.applyPlan({ locks: [{ op: "pin", secret: mine, first: true }] }, T0);
+  assert.deepEqual(pinRows(written).map((row) => row.secret), [mine]);
+  assert.equal(pinOf(await store.locks.all()), mine);
+
+  // 이미 번호가 있으면 적지 않는다 (화면이 "아직 없다"고 본 뒤에 다른 창이나 다른 기기의 번호가 들어온 경우다)
+  written = await store.applyPlan({ locks: [{ op: "pin", secret: theirs, first: true }] }, T0 + 1000);
+  assert.deepEqual(written.locks, [], "적은 줄이 없다는 것으로 화면이 알게 된다");
+  assert.equal(pinOf(await store.locks.all()), mine, "있던 번호가 그대로다");
+  store.close();
+
+  // 다른 기기에서 정한 번호를 받아 둔 기기: 이 앱의 줄이 아니어도(식별자가 달라도) 번호가 있는 것이다
+  const other = await fresh();
+  await other.locks.applyRemote([serverRow({ ...createLock({ id: STRAY + "1", kind: "pin", secret: theirs }, T0) }, 1)]);
+  written = await other.applyPlan({ locks: [{ op: "pin", secret: mine, first: true }] }, T0 + 90000);
+  assert.deepEqual(written.locks, []);
+  assert.equal(pinOf(await other.locks.all()), theirs);
+
+  // 번호 줄이 있어도 쓰이지 않는 것(지운 줄, 읽을 수 없는 확인값)뿐이면 번호가 없는 것이다: 적는다
+  await other.locks.applyRemote([
+    serverRow({ ...createLock({ id: STRAY + "1", kind: "pin", secret: theirs }, T0), deletedAt: iso(T0 + 100000), editedAt: iso(T0 + 100000) }, 2),
+    serverRow({ ...createLock({ id: STRAY + "2", kind: "pin", secret: "pbkdf2-sha256:600000:짧다:짧다" }, T0 + 100000) }, 3),
+  ]);
+  assert.equal(pinOf(await other.locks.all()), "");
+  written = await other.applyPlan({ locks: [{ op: "pin", secret: mine, first: true }] }, T0 + 200000);
+  assert.deepEqual(pinRows(written).map((row) => row.secret), [mine]);
+  assert.equal(pinOf(await other.locks.all()), mine);
+  other.close();
+
+  // 한 묶음 안에서도 앞의 지시가 적은 것을 본다: 두 번째 '처음 정하기'는 적히지 않는다.
+  // 번호가 적히지 않아도 같은 묶음의 다른 지시는 그대로 한다 (번호와 잠금을 함께 물러야 하면 화면이 따로 적는다).
+  const third = await fresh();
+  written = await third.applyPlan(
+    { locks: [{ op: "pin", secret: mine, first: true }, { op: "pin", secret: theirs, first: true }, { op: "lock", path: "개인" }] },
+    T0,
+  );
+  assert.deepEqual(written.locks.map((row) => [row.kind, row.path, row.secret]).sort(), [["folder", "개인", ""], ["pin", "", mine]]);
+  written = await third.applyPlan({ locks: [{ op: "pin", secret: theirs, first: true }, { op: "lock", path: "일" }] }, T0 + 1000);
+  assert.deepEqual(written.locks.map((row) => [row.kind, row.path]), [["folder", "일"]], "번호는 적히지 않고 잠금만 적혔다");
+  assert.equal(pinOf(await third.locks.all()), mine);
+  third.close();
+});
+
+test("잠금 번호, 바꾸기(from): 적는 순간에 쓰이는 번호가 방금 확인한 바로 그 번호일 때만 적는다", async () => {
+  const store = await fresh();
+  const old = await makeVerifier("1234", QUICK);
+  const next = await makeVerifier("5678", QUICK);
+  const theirs = await makeVerifier("9999", QUICK);
+  await store.applyPlan({ locks: [{ op: "pin", secret: old }] }, T0);
+
+  // 확인한 번호가 그대로 쓰이고 있으면 바꾼다
+  let written = await store.applyPlan({ locks: [{ op: "pin", secret: next, from: old }] }, T0 + 1000);
+  assert.deepEqual(written.locks.map((row) => row.secret), [next]);
+  assert.equal(pinOf(await store.locks.all()), next);
+
+  // 그 사이 번호가 달라졌으면 적지 않는다: 옛 번호만 아는 사람이 새 번호를 덮어쓰지 못한다
+  written = await store.applyPlan({ locks: [{ op: "pin", secret: theirs, from: old }] }, T0 + 2000);
+  assert.deepEqual(written.locks, []);
+  assert.equal(pinOf(await store.locks.all()), next);
+
+  // 다른 기기에서 바꾼 번호가 그 사이 도착한 경우도 같다 (더 나중 시각의 다른 줄이 쓰이게 되었다)
+  await store.locks.applyRemote([serverRow({ ...createLock({ id: STRAY + "1", kind: "pin", secret: theirs }, T0 + 90000) }, 1)]);
+  assert.equal(pinOf(await store.locks.all()), theirs);
+  written = await store.applyPlan({ locks: [{ op: "pin", secret: old, from: next }] }, T0 + 100000);
+  assert.deepEqual(written.locks, []);
+  assert.equal(pinOf(await store.locks.all()), theirs);
+  // 지금 쓰이는 번호를 확인했으면 바꾼다 (새 번호는 어느 번호 줄보다도 나중 시각이 된다)
+  written = await store.applyPlan({ locks: [{ op: "pin", secret: old, from: theirs }] }, T0 + 100000);
+  assert.deepEqual(written.locks.map((row) => [row.secret, row.editedAt]), [[old, iso(T0 + 100000)]]);
+  assert.equal(pinOf(await store.locks.all()), old);
+
+  // 한 묶음 안에서도 앞의 지시가 적은 것을 본다
+  written = await store.applyPlan({ locks: [{ op: "pin", secret: next, from: old }, { op: "pin", secret: theirs, from: old }] }, T0 + 200000);
+  assert.deepEqual(written.locks.map((row) => row.secret), [next], "두 번째 지시는 이미 달라진 번호를 대고 있다");
+  assert.equal(pinOf(await store.locks.all()), next);
+
+  // 확인한 번호라고 넘긴 것이 확인값이 아니면 적지 않는다. 번호가 없는 기기에서 빈 값을 대도 '처음 정하기'가 되지 않는다.
+  for (const from of ["", null, undefined, 0, "1234", next + "A", { secret: next }]) {
+    assert.deepEqual((await store.applyPlan({ locks: [{ op: "pin", secret: theirs, from }] }, T0 + 300000)).locks, [], String(from));
+  }
+  const empty = await fresh();
+  for (const from of ["", null, old]) {
+    assert.deepEqual((await empty.applyPlan({ locks: [{ op: "pin", secret: theirs, from }] }, T0)).locks, [], String(from));
+  }
+  assert.equal(pinOf(await empty.locks.all()), "");
+  // 둘을 함께 주면 둘 다 맞아야 하는데, 함께 맞을 수는 없다: 적지 않는다
+  assert.deepEqual((await store.applyPlan({ locks: [{ op: "pin", secret: theirs, from: next, first: true }] }, T0 + 400000)).locks, []);
+  assert.deepEqual((await empty.applyPlan({ locks: [{ op: "pin", secret: theirs, from: "", first: true }] }, T0)).locks, []);
+
+  // 조건이 없는 지시는 무엇이 쓰이고 있든 적는다 (로그인 비밀번호로 본인임을 확인한 '잊었을 때'의 길만 쓴다)
+  written = await store.applyPlan({ locks: [{ op: "pin", secret: theirs }] }, T0 + 500000);
+  assert.deepEqual(written.locks.map((row) => row.secret), [theirs]);
+  assert.equal(pinOf(await store.locks.all()), theirs);
+  store.close();
+  empty.close();
+});
+
 test("한 묶음: 지시는 적힌 순서대로 하고, 돌려주는 것은 끝난 뒤의 줄들이다", async () => {
   const store = await fresh();
   const secret = await makeVerifier("1234", QUICK);

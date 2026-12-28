@@ -208,6 +208,28 @@ test("폴더 나무: 직접 정한 순서가 먼저, 나머지는 가나다순�
   assert.equal(tree[2].sortOrder, null);
 });
 
+test("폴더 나무: 따로 알려 준 경로는 줄도 항목도 없어도 마디로 나온다 (닫힌 잠금의 문)", () => {
+  const items = [item("개발/웹")];
+  const folders = [row("자연", { sortOrder: 0 }), row("개인", { deletedAt: iso(T0) })];
+  const tree = buildFolderTree(items, folders, ["개인", "일/비밀", "개발", ""]);
+  assert.deepEqual(
+    flattenTree(tree).map((n) => [n.path, n.count, n.total, n.children]),
+    [
+      ["자연", 0, 0, 0],
+      ["개발", 0, 1, 1],
+      ["개발/웹", 1, 1, 0],
+      ["개인", 0, 0, 0],
+      ["일", 0, 0, 1],
+      ["일/비밀", 0, 0, 0],
+    ],
+    "항목이나 줄이 있는 폴더와 똑같이 자리 잡고, 이미 있는 폴더는 두 번 나오지 않는다",
+  );
+  assert.equal(tree.find((n) => n.path === "개인").sortOrder, null);
+  // 알려 주지 않으면 예전과 같다
+  assert.deepEqual(flattenTree(buildFolderTree(items, folders)).map((n) => n.path), ["자연", "개발", "개발/웹"]);
+  assert.deepEqual(flattenTree(buildFolderTree(items, folders, [])).map((n) => n.path), ["자연", "개발", "개발/웹"]);
+});
+
 test("자동 등록: 줄이 한 번도 없던 경로만 폴더로 올린다", () => {
   const items = [item("개발/웹/CSS"), item("자연"), item("옛것/안"), trashItem(item("버린것"), clock + 1), item("")];
   const folders = [row("개발"), row("옛것", { deletedAt: iso(T0) }), row("읽기/나중")];

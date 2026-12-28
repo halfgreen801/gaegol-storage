@@ -7,7 +7,7 @@
 // 폴더 이름 바꾸기처럼 여럿을 함께 고치는 일이 중간에 끊겨 반만 적히는 일이 없다.
 
 import { AUTO_EDITED_AT, chainOf, createFolder, editFolder, folderFromRow, folderId, isNewerFolder, isWithin } from "./folders.js";
-import { createLock, editLock, lockFromRow, lockId, parseVerifier } from "./locks.js";
+import { createLock, editLock, lockFromRow, lockId, parseVerifier, pinOf } from "./locks.js";
 import { cleanFolder, editItem, fromRow, nextEditedAt, toIso } from "./model.js";
 
 const ITEMS = "items";
@@ -42,7 +42,25 @@ function finished(tx) {
   });
 }
 
-export function openStore(userId, { idb = globalThis.indexedDB } = {}) {
+/**
+ * 보관소를 열지 못한 까닭이 "이 앱이 다른 탭이나 창에 다른 판으로 열려 있어서"인가.
+ * - 다른 창이 옛 판의 보관소를 연 채 비켜 주지 않는다 (code 'blocked').
+ *   이 앱은 어느 판이든 새 판이 열리려 하면 스스로 닫아 비켜 준다 (아래 makeStore 의 onversionchange. 첫 판부터 있었다).
+ *   그러니 이것은 그 창이 그 알림을 처리하지 못할 때의 일이다 (브라우저가 재워 둔 탭처럼, 멈춰 있는 창).
+ * - 이 창의 코드가 보관소보다 옛 판이다 (VersionError: 다른 창의 새 판이 보관소를 이미 올렸다)
+ * 화면은 이때 사생활 보호 창 이야기가 아니라, 다른 쪽을 닫고 새로 고치라고 알린다.
+ */
+export function isHeldElsewhere(error) {
+  return Boolean(error) && (error.code === "blocked" || error.name === "VersionError");
+}
+
+/**
+ * onClosed({ upgraded }): 이 창이 쓰던 보관소가 다른 창 때문에 닫혔을 때 한 번 부른다.
+ *   upgraded 가 참이면 다른 창의 새 판이 보관소를 올린 것이고(이 창은 새로 고쳐야 한다),
+ *   거짓이면 다른 창이 보관소를 지운 것이다(로그아웃).
+ *   이 창이 스스로 닫거나 지울 때(close, destroy)는 부르지 않는다.
+ */
+export function openStore(userId, { idb = globalThis.indexedDB, onClosed = null } = {}) {
   return new Promise((resolve, reject) => {
     if (!idb) {
       reject(new Error("이 브라우저는 기기 안 보관소(IndexedDB)를 쓸 수 없습니다"));
@@ -59,17 +77,19 @@ export function openStore(userId, { idb = globalThis.indexedDB } = {}) {
       if (!db.objectStoreNames.contains(META)) db.createObjectStore(META);
     };
     open.onerror = () => reject(open.error);
-    open.onblocked = () => reject(new Error("다른 창에서 보관소를 쓰고 있어 열지 못했습니다"));
-    open.onsuccess = () => resolve(makeStore(open.result, idb, userId));
+    open.onblocked = () => reject(Object.assign(new Error("다른 창에서 보관소를 쓰고 있어 열지 못했습니다"), { code: "blocked" }));
+    open.onsuccess = () => resolve(makeStore(open.result, idb, userId, onClosed));
   });
 }
 
-function makeStore(db, idb, userId) {
+function makeStore(db, idb, userId, onClosed) {
   let closed = false;
   // 다른 창이 보관소를 지우거나 올리려 할 때 길을 비켜 준다.
-  db.onversionchange = () => {
+  db.onversionchange = (event) => {
     closed = true;
     db.close();
+    // 지울 때는 새 판 번호가 없다 (null)
+    if (onClosed) onClosed({ upgraded: event?.newVersion != null });
   };
 
   /** 한 묶음의 읽고 쓰기를 한 번에(전부 되거나 전부 안 되거나) 처리한다. */
@@ -430,6 +450,11 @@ function makeStore(db, idb, userId) {
         for (const path of unlock((old) => isWithin(old, from))) lock(to + path.slice(from.length));
       } else if (op.op === "pin") {
         if (!parseVerifier(op.secret)) continue;
+        // 견줘 보고 적기: 화면이 본 것과 적는 순간 사이에 번호가 달라졌으면(다른 창이 바꿨다, 다른 기기의 번호가 도착했다) 적지 않는다.
+        // 지금 쓰이는 번호는 이 묶음의 앞 지시가 적은 것까지 넣어서 본다.
+        const inForce = pinOf(byId.values());
+        if (op.first && inForce) continue;
+        if ("from" in op && !(parseVerifier(op.from) && op.from === inForce)) continue;
         const fresh = createLock({ id: lockId(userId, "pin", ""), kind: "pin", secret: op.secret }, nowMs);
         revive(fresh, rowsOf("pin"), { secret: op.secret, deletedAt: null });
       }
@@ -456,14 +481,22 @@ function makeStore(db, idb, userId) {
    *   'order' 있게 하고 순서를 정한다 (sortOrder 가 null 이면 가나다순)
    *   adopt 와 auto 로 '줄이 한 번도 없던 경로'에 만드는 줄은 가장 오래된 수정 시각으로 적는다.
    *   다른 기기에서 사람이 한 결정이 언제 도착하든 그쪽이 남게 하기 위해서다 (folders.js 의 AUTO_EDITED_AT).
-   * plan.locks: [{ op, path, from, to, secret }] 잠금 줄에 대한 지시 (js/core/locks.js). 폴더 줄 다음에, 적힌 순서대로 한다.
+   * plan.locks: [{ op, path, from, to, secret, first }] 잠금 줄에 대한 지시 (js/core/locks.js). 폴더 줄 다음에, 적힌 순서대로 한다.
    *   'lock'   그 경로의 폴더를 잠근다 (이미 잠겨 있으면 그대로 둔다. 앱의 모양이 아닌 경로는 건너뛴다)
    *   'unlock' 바로 그 경로의 잠금을 푼다 (그 경로의 살아 있는 잠금 줄을 모두 지운 줄로 바꾼다)
    *   'follow' 폴더가 from 에서 to 로 옮겨졌다. from 과 그 아래에 걸린 잠금을 풀고, 옮겨 간 경로를 잠근다
    *            (옮겨 간 경로가 앱의 모양이 아니면 풀기만 한다)
    *   'drop'   그 경로와 그 아래에 걸린 잠금을 모두 푼다 (폴더를 지우며 안의 항목을 다른 곳으로 옮길 때.
    *            그 폴더의 항목이 휴지통에 남아 있으면 넣지 않는다: folders.js 의 planDelete)
-   *   'pin'    잠금 번호의 확인값을 적는다. secret 은 다 만든 확인값이고(makeVerifier), 읽을 수 없는 값이면 건너뛴다
+   *   'pin'    잠금 번호의 확인값을 적는다. secret 은 다 만든 확인값이고(makeVerifier), 읽을 수 없는 값이면 건너뛴다.
+   *            적는 순간에 쓰이고 있는 번호(pinOf: 살아 있고 확인값을 읽을 수 있는 번호 줄)와 견줘 보고 적는다:
+   *              first: true   쓰이는 번호가 없을 때만 적는다 (처음 정하기)
+   *              from: 확인값  쓰이는 번호가 바로 그 확인값일 때만 적는다 (바꾸기. 사람이 방금 맞게 넣은 번호의 확인값을 넘긴다)
+   *              둘 다 없으면  무엇이 쓰이고 있든 적는다 (로그인 비밀번호로 본인임을 확인한 '잊었을 때'의 길만 쓴다)
+   *            조건이 맞지 않으면 번호 줄을 적지 않는다. 화면은 돌려받은 locks 에 번호 줄이 없는 것으로 그것을 안다.
+   *            같은 묶음의 다른 지시는 그대로 한다 (번호가 적혔을 때만 해야 하는 일은 화면이 묶음을 나눠 따로 적는다).
+   *            화면이 본 것과 적는 순간 사이에 다른 창이 번호를 바꾸거나 다른 기기의 번호가 도착해도, 그것을 모른 채
+   *            덮어쓰지 않게 하려는 것이다. (from 칸이 있기만 하면 조건으로 본다. 값이 비었거나 확인값이 아니면 적지 않는다.)
    *   적는 순간에 보관소에 들어 있는 잠금 줄을 기준으로 한다. 계획을 세운 뒤 다른 기기의 잠금이 도착했더라도
    *   폴더와 함께 따라 옮겨진다.
    *

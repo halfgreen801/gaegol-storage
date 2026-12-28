@@ -276,8 +276,10 @@ function byOrder(a, b) {
 /**
  * 폴더 나무. 각 마디: { name, path, count(바로 안의 항목), total(아래 포함), sortOrder, children }
  * 직접 순서를 정한 폴더가 먼저 그 순서대로, 나머지는 가나다순으로 뒤에 온다.
+ * also: 폴더 줄도 항목도 없지만 나무에 마디로 나와야 하는 경로들. 닫혀 있는 잠금의 문이 쓴다
+ *   (js/core/locks.js 의 shownState: 가리는 중에는 문 안의 줄과 항목을 넘기지 않으므로, 문의 이름이 나오게 따로 알려 준다).
  */
-export function buildFolderTree(items, folders = []) {
+export function buildFolderTree(items, folders = [], also = []) {
   const live = liveFolders(folders);
   const root = { name: "", path: "", count: 0, total: 0, sortOrder: null, children: [], index: new Map() };
   const step = (node, name) => {
@@ -290,7 +292,8 @@ export function buildFolderTree(items, folders = []) {
     }
     return child;
   };
-  for (const path of live.keys()) {
+  for (const path of [...live.keys(), ...also]) {
+    if (!path) continue;
     let node = root;
     for (const name of path.split("/")) node = step(node, name);
   }

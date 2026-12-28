@@ -109,6 +109,23 @@
   display: none !important;
 }
 
+/* 폴더 잠금을 열어 둔 채 다른 탭이나 앱으로 갔을 때: 돌아오는 순간 잠긴 폴더의 내용이 잠깐 비치지 않게
+   화면을 통째로 가린다. 표시는 js/main.js 가 붙이고, 돌아와서 다시 잠글지 따진 뒤에 뗀다.
+   안의 어떤 것도 빠져나가지 못하게 한다: body 만 가리면, visibility 를 따로 정한 것(좁은 화면에서 펼친
+   왼쪽 메뉴의 visible)은 그대로 보인다. 그래서 안의 모든 요소와 그 앞뒤에 덧붙는 것, 떠 있는 창의 뒤 배경까지
+   하나하나 가리고, 다른 규칙이 이기지 못하게 !important 를 붙인다.
+   (이 파일의 다른 곳에서 visibility 에 !important 를 쓰지 않는다. 쓰면 이 가림막을 뚫는다.)
+   천천히 바뀌게 하는 것(transition)도 가려 둔 동안에는 끈다: 바뀌는 중의 값은 !important 보다도 앞서므로,
+   visibility 를 천천히 바꾸는 요소가 있으면 그 시간만큼 가려지지 않은 채로 보인다. */
+html[data-cover] body,
+html[data-cover] body *,
+html[data-cover] body *::before,
+html[data-cover] body *::after,
+html[data-cover] body *::backdrop {
+  visibility: hidden !important;
+  transition: none !important;
+}
+
 html {
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
@@ -1934,6 +1951,225 @@ html[data-mode="save"] #editorDialog::backdrop {
   }
 }
 
+/* ---------- 폴더 잠금 ---------- */
+
+/* 왼쪽 메뉴: 잠금을 열어 둔 동안 보이는 줄 */
+.lock-open {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 0 4px;
+  padding: 2px 2px 2px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-size: 13px;
+}
+
+.lock-open .icon {
+  width: 16px;
+  height: 16px;
+  color: var(--accent);
+}
+
+/* 글은 한 줄에 둔다 (옆의 '지금 잠그기'와 나란히). 글이 길면 두 줄로 접혀 줄이 높아진다. */
+.lock-open span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* 폴더 관리 창: 잠금 단추 줄과 그 옆의 안내 */
+.fm-lock {
+  align-items: center;
+}
+
+.fm-lock-hint {
+  flex: 1 1 12em;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+/* 설정 창: 폴더가 없는 잠금 */
+.lock-leftovers {
+  display: grid;
+  gap: 8px;
+}
+
+.lock-leftovers h4 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.lock-leftovers ul {
+  display: grid;
+  gap: 4px;
+}
+
+.lock-leftovers li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding-left: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  font-size: 14px;
+}
+
+.lock-leftovers li span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.lock-leftovers li .btn {
+  min-height: 36px;
+  font-size: 14px;
+}
+
+/* 번호를 누르는 창 */
+
+/* 눌림 자리를 창 자체에 둔다 (자판의 엔터가 '확인'이 되도록). 창 둘레에 테두리는 그리지 않는다. */
+.pin:focus {
+  outline: none;
+}
+
+.pin .dialog-head {
+  padding-right: 20px;
+}
+
+.pin .dialog-body {
+  gap: 10px;
+}
+
+/* 태블릿에서는 아래에서 올라오는 창이 화면 폭을 다 차지한다. 그래도 숫자 단추가 옆으로 길게 늘어나지 않게,
+   제목과 안의 내용을 손에 맞는 폭의 한 줄기로 가운데에 둔다 (휴대폰과 넓은 화면에서는 달라지는 것이 없다). */
+.pin .dialog-head h2,
+.pin .dialog-body > * {
+  width: 100%;
+  max-width: 380px;
+  margin-inline: auto;
+}
+
+.pin-caution {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+/* 누른 자릿수만큼 점이 찍히는 줄. 숫자는 화면 어디에도 적지 않는다. */
+.pin-dots {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 48px;
+  padding: 6px 12px;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+
+.pin-dot {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--ink);
+}
+
+.pin-hint {
+  color: var(--faint);
+  font-size: 15px;
+}
+
+.pin .form-error {
+  text-align: center;
+}
+
+.pin-pad {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.pin-key {
+  min-height: 54px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  color: var(--ink);
+  font-size: 23px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  /* 숫자를 빠르게 이어 눌러도 화면이 커지지 않게 한다 (두 번 누르기 확대) */
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background 0.1s;
+}
+
+.pin-key.word {
+  font-size: 16px;
+}
+
+.pin-key.ok {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+@media (hover: hover) {
+  .pin-key:hover {
+    background: var(--fill-hover);
+  }
+
+  .pin-key.ok:hover {
+    background: var(--accent-strong);
+  }
+}
+
+.pin-key:active {
+  background: var(--fill-hover);
+}
+
+.pin-key.ok:active {
+  background: var(--accent-strong);
+}
+
+.pin-key:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* 로그인 비밀번호를 묻는 칸: 비밀번호 칸(type=password)이 아니라 보통 글자 칸이고, 글자를 모양으로만 가린다.
+   (까닭은 index.html 의 accountDialog 에 적어 두었다.) */
+.masked {
+  -webkit-text-security: disc;
+}
+
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  min-height: 32px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.check-row input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
 /* ---------- 좁은 화면 (휴대폰, 세로 태블릿) ---------- */
 
 .only-narrow {
@@ -2033,6 +2269,10 @@ html[data-mode="save"] #editorDialog::backdrop {
     max-height: 92dvh;
     margin: auto 0 0;
     border-radius: 18px 18px 0 0;
+  }
+
+  .pin-key {
+    min-height: 58px;
   }
 
   /* 저장 창: 작은 창이나 휴대폰에서는 화면을 가득 채운다 (뒤에 보일 것이 없다). */

@@ -66,16 +66,23 @@ async function startForeign() {
   };
 }
 
+let starting = null;
 before(async () => {
-  await mkdir(OUT, { recursive: true });
-  db = await createTestDatabase();
-  for (const user of USERS) await db.addUser(user.id, user.email);
-  server = await startServer({ pool: db.pool, users: USERS, config: { wikiRepo: WIKI_REPO } });
-  foreign = await startForeign();
-  browser = await chromium.launch();
+  starting = (async () => {
+    await mkdir(OUT, { recursive: true });
+    db = await createTestDatabase();
+    for (const user of USERS) await db.addUser(user.id, user.email);
+    server = await startServer({ pool: db.pool, users: USERS, config: { wikiRepo: WIKI_REPO } });
+    foreign = await startForeign();
+    browser = await chromium.launch();
+  })();
+  await starting;
 });
 
 after(async () => {
+  // 이름으로 고른 시험(--test-name-pattern)이 이 파일에 하나도 없으면, Node 는 before 가 끝나기 전에 after 를 부른다.
+  // 그때에도 띄우던 것을 끝까지 기다렸다가 닫는다 (닫지 않으면 브라우저와 서버가 남아 시험이 끝나지 않는다).
+  await starting?.catch(() => null);
   await browser?.close();
   await foreign?.close();
   await server?.close();
@@ -2567,13 +2574,14 @@ test("폴더 관리: 직접 만든 빈 폴더와 순서가 다른 기기에도 �
   await phone.page.waitForSelector("#foldersActions:not([hidden])");
   await phone.page.waitForTimeout(200);
   await phone.page.screenshot({ path: OUT + "phone-folders.png" });
-  const actions = await phone.page.locator("#foldersActions .btn").evaluateAll((nodes) =>
+  // 보이는 단추만 본다 (잠기지 않은 폴더에는 '잠금 걸기'가 보이고, '잠금 열기'와 '잠금 없애기'는 숨어 있다).
+  const actions = await phone.page.locator("#foldersActions .btn:not([hidden])").evaluateAll((nodes) =>
     nodes.map((n) => {
       const box = n.getBoundingClientRect();
       return box.left >= 0 && box.right <= window.innerWidth && box.bottom <= window.innerHeight && box.height >= 40;
     }),
   );
-  assert.deepEqual(actions, [true, true, true, true, true, true], "휴대폰에서도 단추 여섯 개가 화면 안에 누를 만한 크기로 보인다");
+  assert.deepEqual(actions, [true, true, true, true, true, true, true], "휴대폰에서도 단추 일곱 개가 화면 안에 누를 만한 크기로 보인다");
   // 고른 폴더를 다시 누르면 고르기가 풀린다
   await phone.page.click('#foldersTree .fm-item[data-path="개발"] .fm-row');
   await phone.page.waitForSelector("#foldersActions", { state: "hidden" });
@@ -2946,17 +2954,17 @@ test("폴더 관리 창: 이름이 길거나 폴더가 깊고 많아도 옆으�
   }, deep);
   assert.ok(deepName >= 60, `12단계 아래 폴더도 이름이 보인다 (보이는 폭 ${Math.round(deepName)}px)`);
 
-  // 긴 이름의 폴더를 고르면 아래쪽 단추 여섯 개가 모두 화면 안에 있다
+  // 긴 이름의 폴더를 고르면 아래쪽에 보이는 단추 일곱 개('잠금 걸기'까지)가 모두 화면 안에 있다
   await phone.page.locator("#foldersTree .fm-item", { hasText: "띄어쓰기없이" }).locator(".fm-row").click();
   await phone.page.waitForSelector("#foldersActions:not([hidden])");
   const toolbar = await phone.page.evaluate(() => {
     const within = (n) => {
       const box = n.getBoundingClientRect();
-      return box.left >= 0 && box.right <= window.innerWidth + 0.5 && box.top >= 0 && box.bottom <= window.innerHeight + 0.5;
+      return box.width > 0 && box.left >= 0 && box.right <= window.innerWidth + 0.5 && box.top >= 0 && box.bottom <= window.innerHeight + 0.5;
     };
-    return { buttons: [...document.querySelectorAll("#foldersActions .btn")].map(within), label: within(document.querySelector("#foldersPicked")) };
+    return { buttons: [...document.querySelectorAll("#foldersActions .btn:not([hidden])")].map(within), label: within(document.querySelector("#foldersPicked")) };
   });
-  assert.deepEqual(toolbar, { buttons: [true, true, true, true, true, true], label: true });
+  assert.deepEqual(toolbar, { buttons: [true, true, true, true, true, true, true], label: true });
   assert.deepEqual(await phone.page.evaluate(widths), { page: 0, dialog: 0, body: 0, tree: 0, rows: true, counts: true });
   await phone.page.screenshot({ path: OUT + "phone-folders-long.png" });
 

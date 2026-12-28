@@ -6,7 +6,7 @@ import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { createFolder, folderId } from "../../js/core/folders.js";
 import { lockId } from "../../js/core/locks.js";
 import { createItem, editItem, toRow } from "../../js/core/model.js";
-import { dbNameFor, openStore } from "../../js/core/store.js";
+import { dbNameFor, isHeldElsewhere, openStore } from "../../js/core/store.js";
 
 globalThis.IDBKeyRange = IDBKeyRange;
 
@@ -437,6 +437,90 @@ test("처음 만드는 보관소에도, 맨 처음 판(0.1)에서 바로 올라�
   assert.deepEqual([written.folders.length, written.locks.length], [1, 1]);
   store.close();
   assert.deepEqual(await shapeOf(idb, dbNameFor("user-2")), { version: 3, stores: ["folders", "items", "locks", "meta"] });
+});
+
+/** 앱의 코드가 아닌 것이 보관소를 직접 연다 (다른 탭에 떠 있는 다른 판의 앱을 흉내 낸다) */
+const rawOpen = (idb, name, version, { onversionchange = null } = {}) =>
+  new Promise((resolve, reject) => {
+    const open = idb.open(name, version);
+    open.onupgradeneeded = () => {
+      for (const store of ["items", "folders", "locks"]) {
+        if (!open.result.objectStoreNames.contains(store)) open.result.createObjectStore(store, { keyPath: "id" }).createIndex("dirty", "dirty");
+      }
+      if (!open.result.objectStoreNames.contains("meta")) open.result.createObjectStore("meta");
+    };
+    open.onsuccess = () => {
+      if (onversionchange) open.result.onversionchange = onversionchange;
+      resolve(open.result);
+    };
+    open.onerror = () => reject(open.error);
+  });
+
+test("보관소를 열지 못한 까닭: 다른 탭의 다른 판 때문인지 가려낸다", async () => {
+  // (1) 이 창의 코드가 보관소보다 옛 판이다: 다른 탭의 새 판이 보관소를 이미 올렸다
+  const idb = new IDBFactory();
+  (await rawOpen(idb, dbNameFor("user-1"), 4)).close();
+  const older = await openStore("user-1", { idb }).then(
+    () => null,
+    (error) => error,
+  );
+  assert.ok(older, "더 새 판의 보관소는 열지 못한다");
+  assert.equal(older.name, "VersionError");
+  assert.equal(isHeldElsewhere(older), true);
+
+  // (2) 다른 탭이 옛 판의 보관소를 연 채 비켜 주지 않는다 (앱은 어느 판이든 스스로 비켜 주므로, 멈춰 있는 탭일 때의 일이다)
+  const held = await rawOpen(idb, dbNameFor("user-2"), 2, { onversionchange: () => {} });
+  const blocked = await openStore("user-2", { idb }).then(
+    () => null,
+    (error) => error,
+  );
+  assert.ok(blocked, "다른 탭이 옛 판의 보관소를 놓아 주지 않는 동안에는 열지 못한다");
+  assert.equal(isHeldElsewhere(blocked), true);
+  held.close();
+
+  // (3) 그 밖의 까닭은 아니다 (보관소를 쓸 수 없는 브라우저, 사생활 보호 창 등)
+  const none = await openStore("user-3", { idb: null }).catch((error) => error);
+  assert.equal(isHeldElsewhere(none), false);
+  for (const other of [new Error("저장 공간이 없습니다"), Object.assign(new Error("x"), { name: "InvalidStateError" }), null, undefined, "글자"]) {
+    assert.equal(isHeldElsewhere(other), false);
+  }
+});
+
+test("다른 탭이 보관소의 판을 올리면 이 창의 보관소는 닫히고, 그 사실을 알려 준다", async () => {
+  const idb = new IDBFactory();
+  const told = [];
+  const store = await openStore("user-1", { idb, onClosed: (why) => told.push(why) });
+  await store.putLocal([make("https://a.example/")]);
+  assert.equal(store.isClosed, false);
+
+  // 다른 탭의 새 판이 보관소를 올린다. 이 창이 비켜 주므로 막히지 않고 열린다.
+  const newer = await rawOpen(idb, dbNameFor("user-1"), 4);
+  assert.deepEqual(told, [{ upgraded: true }]);
+  assert.equal(store.isClosed, true);
+  await assert.rejects(store.putLocal([make("https://b.example/")]), "닫힌 보관소에는 적지 못한다");
+  newer.close();
+
+  // 다른 탭이 로그아웃하며 보관소를 지울 때도 닫히지만, 새 판으로 바뀐 것은 아니다
+  const again = [];
+  const second = await openStore("user-2", { idb, onClosed: (why) => again.push(why) });
+  await new Promise((resolve, reject) => {
+    const req = idb.deleteDatabase(dbNameFor("user-2"));
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error);
+  });
+  assert.deepEqual(again, [{ upgraded: false }]);
+  assert.equal(second.isClosed, true);
+
+  // 이 창이 스스로 닫거나 지울 때는 알리지 않는다. 알림을 받는 쪽이 없어도 된다.
+  const own = [];
+  const third = await openStore("user-3", { idb, onClosed: (why) => own.push(why) });
+  third.close();
+  const fourth = await openStore("user-4", { idb, onClosed: (why) => own.push(why) });
+  await fourth.destroy();
+  assert.deepEqual(own, []);
+  const quiet = await openStore("user-5", { idb });
+  (await rawOpen(idb, dbNameFor("user-5"), 4)).close();
+  assert.equal(quiet.isClosed, true);
 });
 
 test("잠금 지시가 없는 계획은 예전과 똑같이 적히고, 잠금은 건드리지 않는다", async () => {

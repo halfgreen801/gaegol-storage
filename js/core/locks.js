@@ -16,7 +16,7 @@
 // - 잠금 줄도 폴더 줄과 똑같이 서버와 맞춘다 (줄마다 나중에 고친 쪽이 남고, 서버가 번호 rev 를 붙이고,
 //   지운 줄은 deletedAt 이 붙은 채 남는다).
 
-import { chainOf, sha256 } from "./folders.js";
+import { chainOf, liveFolders, parentOf, sha256 } from "./folders.js";
 import { cleanFolder, LIMITS, nextEditedAt, toIso } from "./model.js";
 
 /** 잠금 번호의 자릿수 (숫자만) */
@@ -402,4 +402,115 @@ export function guardFolderChange(area, open, change) {
     return area.holds(path) ? "holds-locked" : null;
   }
   return area.covers(path) && !area.isDoor(path) ? "locked" : null;
+}
+
+// ------------------------------------------------------------ 화면에 보여도 되는 것
+
+/**
+ * 화면에 보여도 되는 것을 가려낸다. 화면(js/main.js 의 refresh)은 이것이 돌려준 것만 그린다.
+ * "잠긴 범위 안의 것을 가린다"는 판단은 여기 한 곳에만 둔다. 그리는 곳마다 따로 따지면 한 곳만 빠뜨려도 샌다.
+ * 가리는 중에는 잠긴 범위 안의 항목이 '없는 것'이다: 목록, 찾기, 태그, 숫자, 휴지통, 내보내기 어디에도 나오지 않는다.
+ *
+ * items: 항목 전부 (지운 것 포함), folders: 폴더 줄 전부 (지운 줄 포함). 한 번만 돌 수 있는 것을 넘겨도 된다.
+ * area: lockArea 의 결과, hiding: 가리는 중인가 (잠근 폴더가 있고, 이 창에서 잠금을 열지 않았다)
+ *
+ * 결과
+ *   items      보여도 되는 항목. 가리는 중에는 잠긴 범위 안의 항목이 휴지통의 것까지 빠진다.
+ *   folders    보여도 되는 폴더 줄. 가리는 중에는 잠긴 범위 안의 줄이 빠지고 문의 줄만 남는다.
+ *              받은 줄 그대로이고 지어낸 줄은 없다 (백업에 넣거나 계획에 넘겨도 된다).
+ *   doors      있는 문들의 경로 (글자 순서로). '있다'는 것은 그 경로나 그 아래에 살아 있는 폴더 줄이나
+ *              지우지 않은 항목이 있다는 뜻이다. 폴더가 없어진 잠금은 문으로 치지 않는다.
+ *              가리는 중에는 문 안의 줄과 항목이 빠지므로, 문이 폴더 나무에 나오려면 이 경로들을
+ *              buildFolderTree 의 셋째 값으로 넘겨야 한다 (나무의 마디로만 생기고, 폴더 줄은 지어내지 않는다).
+ *   marks      Map(경로 → 'closed' | 'open'): 자물쇠 그림을 붙일 폴더.
+ *              가리는 중에는 문마다 'closed', 잠금이 열려 있으면 잠근 폴더마다(문 안에 따로 잠근 폴더도) 'open'.
+ *   leftovers  폴더가 없는 잠금의 경로들 (글자 순서로). 잠금이 열려 있을 때만 채운다.
+ *              가리는 중에는 비운다 (이름도 개수도 드러내지 않는다).
+ */
+export function shownState({ items, folders, area, hiding }) {
+  const all = [...items];
+  const rows = [...folders];
+  if (!area.size) return { items: all, folders: rows, doors: [], marks: new Map(), leftovers: [] };
+
+  // 실제로 있는 폴더의 경로들 (윗단계 포함): 그 경로나 그 아래에 살아 있는 폴더 줄이나 지우지 않은 항목이 있다
+  const exists = new Set();
+  const noted = new Set();
+  const note = (path) => {
+    if (!path || noted.has(path)) return;
+    noted.add(path);
+    for (const step of chainOf(path)) exists.add(step);
+  };
+  for (const path of liveFolders(rows).keys()) note(path);
+  for (const item of all) if (!item.deletedAt) note(item.folder);
+  const doors = area.doors.filter((path) => exists.has(path));
+
+  if (!hiding) {
+    const marks = new Map();
+    for (const path of area.paths) if (exists.has(path)) marks.set(path, "open");
+    return { items: all, folders: rows, doors, marks, leftovers: area.paths.filter((path) => !exists.has(path)) };
+  }
+
+  // 같은 폴더의 항목이 많으므로 폴더마다 한 번만 따진다
+  const known = new Map();
+  const covered = (path) => {
+    let answer = known.get(path);
+    if (answer === undefined) {
+      answer = area.covers(path);
+      known.set(path, answer);
+    }
+    return answer;
+  };
+  return {
+    items: all.filter((item) => !covered(item.folder)),
+    folders: rows.filter((row) => !covered(row.path) || area.isDoor(row.path)),
+    doors,
+    marks: new Map(doors.map((path) => [path, "closed"])),
+    leftovers: [],
+  };
+}
+
+/**
+ * 폴더를 옮기거나 이름을 바꾸거나 새로 만들 때, 그 폴더가 잠긴 범위의 안팎을 넘나드는가.
+ * 적기 전의 잠금 줄로 본다. from: 지금 경로 (새로 만들 때는 빈 글자), to: 옮겨 갈(만들) 경로
+ * 결과
+ *   'out'        윗단계의 잠금에 덮여 있다가 잠긴 범위 밖으로 나온다 (이제 번호 없이 보인다)
+ *   'in'         잠긴 폴더 안으로 들어간다
+ *   'same-name'  폴더가 없어진 채 남아 있던 잠금의 자리에 들어가, 그 잠금으로 잠긴다
+ *   ''           달라지지 않는다
+ * 폴더 자신에 건 잠금은 폴더를 따라가므로(store.js 의 follow) 그런 폴더는 어디로 가도 잠긴 채다.
+ */
+export function coverChange(area, { from = "", to = "" }) {
+  const before = Boolean(from) && area.covers(from);
+  const after = (Boolean(from) && area.has(from)) || area.covers(to);
+  if (before === after) return "";
+  if (before) return "out";
+  return area.covers(parentOf(String(to ?? ""))) ? "in" : "same-name";
+}
+
+// ------------------------------------------------------------ 번호를 누르는 창
+
+/**
+ * 번호를 누르는 창에서 글쇠 하나를 누른 뒤의 숫자들.
+ * key: '0'~'9' 한 글자(화면의 숫자 단추, 자판의 숫자)면 뒤에 붙이고, 'Backspace' 면 한 자리를 지운다.
+ * PIN_MAX 자리를 넘는 숫자와 그 밖의 글쇠는 아무 일도 하지 않는다.
+ */
+export function typePin(digits, key) {
+  const now = String(digits ?? "");
+  if (key === "Backspace") return now.slice(0, -1);
+  if (typeof key !== "string" || !/^[0-9]$/.test(key)) return now;
+  return now.length >= PIN_MAX ? now : now + key;
+}
+
+/** 틀린 번호를 잇달아 이만큼 넣으면, 그 뒤로는 틀릴 때마다 PIN_WAIT_MS 를 기다려야 다시 넣을 수 있다 */
+export const PIN_FREE_TRIES = 5;
+export const PIN_WAIT_MS = 30000;
+
+/**
+ * 번호를 한 번 더 틀린 뒤의 상태. fails: 지금까지 잇달아 틀린 횟수
+ * 결과: { fails(이번 것까지), waitUntil(이때까지는 다시 넣을 수 없다. 기다릴 필요가 없으면 0) }
+ * (맞는 번호를 넣거나 번호를 새로 정하면 화면이 횟수를 0 으로 되돌린다.)
+ */
+export function afterWrongPin(fails, nowMs = Date.now()) {
+  const next = (Number(fails) || 0) + 1;
+  return { fails: next, waitUntil: next >= PIN_FREE_TRIES ? nowMs + PIN_WAIT_MS : 0 };
 }
