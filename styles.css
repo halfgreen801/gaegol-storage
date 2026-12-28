@@ -1451,7 +1451,8 @@ html[data-mode="save"] #editorDialog::backdrop {
   font-size: 13px;
 }
 
-.guide-steps kbd {
+.guide-steps kbd,
+.settings-more kbd {
   padding: 1px 5px;
   border: 1px solid var(--line-strong);
   border-radius: 5px;
@@ -1787,6 +1788,11 @@ html[data-mode="save"] #editorDialog::backdrop {
   margin-top: 2px;
   color: var(--muted);
   font-size: 13px;
+}
+
+/* 순서 아래에 덧붙이는 말 */
+.settings-more ol + .settings-detail {
+  margin-top: 10px;
 }
 
 .settings-more .guide-copy code {

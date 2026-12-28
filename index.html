@@ -136,6 +136,7 @@
                   <option value="edited">최근 고친 순</option>
                 </select>
               </label>
+              <button id="trashEmpty" class="btn quiet danger" type="button" aria-haspopup="dialog" hidden>휴지통 비우기</button>
               <button id="selectButton" class="btn quiet" type="button" aria-pressed="false">선택</button>
             </div>
           </div>
@@ -153,6 +154,7 @@
           <button id="bulkReadOn" class="btn quiet" type="button">읽을거리에 넣기</button>
           <button id="bulkReadOff" class="btn quiet" type="button">읽을거리에서 빼기</button>
           <button id="bulkRestore" class="btn quiet" type="button">되살리기</button>
+          <button id="bulkPurge" class="btn quiet danger" type="button" aria-haspopup="dialog">완전히 지우기</button>
           <button id="bulkDelete" class="btn quiet danger" type="button">지우기</button>
         </div>
         <button id="bulkDone" class="btn bulk-done" type="button">끝</button>
@@ -290,6 +292,23 @@
             <button id="importButton" class="btn" type="button">파일 고르기</button>
             <input id="importFile" type="file" accept=".html,.htm,.json,text/html,application/json" hidden>
           </div>
+          <details id="edgeGuide" class="settings-more">
+            <summary>Edge 즐겨찾기 한꺼번에 옮기기</summary>
+            <p class="settings-detail">Edge 에 모아 둔 즐겨찾기를 폴더째 한 번에 옮깁니다. Edge 를 쓰던 컴퓨터에서 합니다.</p>
+            <ol>
+              <li>Edge 에서 즐겨찾기를 엽니다.
+                <small><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>O</kbd></small>
+              </li>
+              <li>즐겨찾기 창 위쪽의 <kbd>…</kbd> 단추를 누르고 '즐겨찾기 내보내기'를 고릅니다.</li>
+              <li>파일을 저장합니다.
+                <small>어디에 저장했는지 기억해 둡니다 (보통 '다운로드' 폴더).</small>
+              </li>
+              <li>이 화면의 '파일 고르기'를 누르고, 방금 저장한 파일을 고릅니다.
+                <small>폴더와 링크가 몇 개 들어가는지 먼저 보여 줍니다. 확인하고 '가져오기'를 누르면 들어갑니다.</small>
+              </li>
+            </ol>
+            <p class="settings-detail">폴더는 Edge 에 있던 모양대로 만들어집니다 (빈 폴더도 만듭니다). 폴더의 순서만 가나다순으로 보이는데, '폴더 관리'에서 바꿀 수 있습니다. Edge 에 있는 즐겨찾기는 그대로 남습니다.</p>
+          </details>
         </section>
 
         <section>
@@ -416,6 +435,14 @@
             <span>넣을 폴더</span>
             <input id="importPrefix" type="text" maxlength="100" autocomplete="off" list="folderOptions" placeholder="비워 두면 파일의 폴더 그대로">
           </label>
+          <label class="switch-row" id="importUnwrapField" hidden>
+            <input id="importUnwrap" type="checkbox">
+            <span>
+              <strong id="importUnwrapLabel">'즐겨찾기 모음' 폴더를 풀어 그 안의 폴더를 맨 위에 두기</strong>
+              <small id="importUnwrapHint">켜면 '즐겨찾기 모음' 폴더 없이, 그 안의 폴더와 링크가 바로 들어갑니다.</small>
+            </span>
+          </label>
+          <p id="importError" class="form-error" role="alert" hidden></p>
         </div>
         <footer class="dialog-foot">
           <span class="spacer"></span>

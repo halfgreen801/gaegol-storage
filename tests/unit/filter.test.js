@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { countTags, countViews, filterItems, isInFolder } from "../../js/core/filter.js";
-import { createItem, editItem, trashItem } from "../../js/core/model.js";
+import { createItem, editItem, purgePatch, trashItem } from "../../js/core/model.js";
 
 const T0 = Date.UTC(2026, 11, 27, 9, 0, 0);
 let clock = T0;
@@ -72,4 +72,19 @@ test("태그 세기", () => {
     { tag: "관찰", count: 1 },
     { tag: "봄", count: 1 },
   ]);
+});
+
+test("완전히 지운 줄은 어디에도 나오지 않고 세지도 않는다", () => {
+  const purged = editItem(
+    trashItem(make({ url: "https://purged.example.com", title: "완전히 지운 글", folder: "개발", tags: ["React"], isReading: true }), now - 2000),
+    purgePatch(),
+    now - 1000,
+  ).item;
+  const all = [...items, purged];
+  for (const view of ["all", "reading", "unfiled", "trash"]) {
+    assert.deepEqual(titles(filterItems(all, { view, now })), titles(filterItems(items, { view, now })), view);
+  }
+  assert.deepEqual(filterItems(all, { view: "trash", query: "deleted.invalid", now }), [], "비운 주소로 찾아도 나오지 않는다");
+  assert.deepEqual(countViews(all, now), countViews(items, now));
+  assert.deepEqual(countTags(all), countTags(items));
 });

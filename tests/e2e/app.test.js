@@ -12,6 +12,7 @@ import { after, before, test as nodeTest } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { saveButtonCode } from "../../js/core/incoming.js";
+import { edgeLarge, edgeSample, LONG_NAMES } from "../fixtures/edge-favorites.js";
 import { asUser, createTestDatabase } from "../support/db.js";
 import { startServer } from "./server.js";
 
@@ -165,6 +166,23 @@ async function waitTitles(page, expected, message) {
     assert.deepEqual(await titles(page), expected, message);
   }
 }
+
+/** 목록에 그 제목들이 (순서와 상관없이) 보이기를 기다린다. 휴지통은 한꺼번에 지운 것들의 순서가 정해져 있지 않다. */
+async function waitTitleSet(page, expected, message) {
+  const want = [...expected].sort();
+  try {
+    await page.waitForFunction(
+      (list) => JSON.stringify([...document.querySelectorAll("#list .item-title")].map((n) => n.textContent).sort()) === JSON.stringify(list),
+      want,
+      { timeout: 15000 },
+    );
+  } catch {
+    assert.deepEqual((await titles(page)).sort(), want, message);
+  }
+}
+
+/** 목록에서 그 제목의 줄 */
+const itemRow = (title) => `#list .item:has(.item-title:text-is("${title}"))`;
 
 /**
  * 편집 창의 폴더 고르는 칸에서 폴더를 고른다.
@@ -570,11 +588,15 @@ test("즐겨찾기 파일 가져오기, 찾기, 폴더와 태그, 여러 개 선
   await page.click("#settingsButton");
   await page.setInputFiles("#importFile", { name: "favorites.html", mimeType: "text/html", buffer: Buffer.from(html) });
   await page.waitForSelector("#importDialog[open]");
-  assert.deepEqual(await page.$$eval("#importSummary dd", (n) => n.map((x) => x.textContent)), ["5개", "3개", "1개", "1개"]);
+  // 찾은 것 5, 넣을 것 3, 이미 있는 주소 1, 웹 주소가 아닌 것 1, 새로 만들 폴더 2 (즐겨찾기 모음과 그 안의 개발)
+  assert.deepEqual(await page.$$eval("#importSummary dd", (n) => n.map((x) => x.textContent)), ["5개", "3개", "1개", "1개", "2개"]);
   await page.fill("#importPrefix", "Edge");
+  // '넣을 폴더'를 적으면 그 폴더까지 셋을 만든다
+  assert.deepEqual(await page.$$eval("#importSummary dd", (n) => n.map((x) => x.textContent)), ["5개", "3개", "1개", "1개", "3개"]);
   await page.click("#importConfirm");
   await closed(page, "importDialog");
   await closed(page, "settingsDialog");
+  assert.match(await page.textContent("#toasts"), /3개를 가져오고, 폴더 3개를 만들었습니다/);
   await waitTitles(page, ["이미 있던 React", '<img src=x onerror="window.__xss=1">', "CSS 그리드", "첫 글 & <b>굵게</b>"]);
   assert.equal(await page.evaluate(() => window.__xss), undefined, "파일 속 글자가 코드로 실행되지 않는다");
   assert.equal(await page.$$eval("#list img, #list b", (n) => n.length), 0);
@@ -1300,6 +1322,13 @@ test("저장 창: 이 기기의 사본이 오래됐어도, 다른 기기에서 �
     asUser(db.pool, user.id, (c) => c.query(`update public.storage_items set ${set} where url = $1`, [url(path), ...values]));
   const editElsewhere = (path, set, values) => elsewhere(path, set + ", edited_at = clock_timestamp()", values);
   const trashElsewhere = (path) => elsewhere(path, "deleted_at = clock_timestamp(), edited_at = clock_timestamp()");
+  /** 다른 기기가 그 항목을 지운 뒤 휴지통까지 비웠다 (줄은 남고 내용만 비워진다: js/core/model.js 의 PURGED_AT) */
+  const purgeElsewhere = (path) =>
+    elsewhere(
+      path,
+      `url = 'https://deleted.invalid/', title = '', note = '', folder = '', tags = '{}', is_reading = false, reading_at = null,
+       deleted_at = '1970-01-01T00:00:00Z', edited_at = clock_timestamp()`,
+    );
   /** 이 기기가 앱을 떠난다: 이때부터 서버의 변경을 모른다 (저장 단추만 쓰는 브라우저가 늘 이렇다) */
   const away = (target) => target.goto(foreign.url + "/elsewhere");
   try {
@@ -1310,14 +1339,15 @@ test("저장 창: 이 기기의 사본이 오래됐어도, 다른 기기에서 �
       ["back-again", "되살릴 글"],
       ["gone-late", "늦게 알게 될 글"],
       ["gone-ahead", "시계가 앞선 기기가 지울 글"],
+      ["purged-late", "다른 기기가 완전히 지울 글"],
       ["untitled", ""], // 단축어로 저장해 제목이 없는 항목
     ]) {
       await add(page, { url: url(path), title });
     }
-    await waitRows(user, (r) => r.length === 6, "서버에 올라감");
+    await waitRows(user, (r) => r.length === 7, "서버에 올라감");
     await phase(page, "idle");
     await login(third.page, user, hasty.url);
-    await third.page.waitForFunction(() => document.querySelector("#listCount").textContent === "6개");
+    await third.page.waitForFunction(() => document.querySelector("#listCount").textContent === "7개");
     await phase(third.page, "idle");
     await away(page);
     await away(third.page);
@@ -1409,6 +1439,23 @@ test("저장 창: 이 기기의 사본이 오래됐어도, 다른 기기에서 �
     await third.page.click("#editorSave");
     await quickNotice(third.page, "저장했습니다");
     assert.deepEqual((await row("gone-ahead")).map((r) => r.deleted), [false]);
+
+    // 6-1) 다른 기기에서 지우고 휴지통까지 비운 것이면 그 줄에는 내용이 남아 있지 않다.
+    //      지운 표시만 걷지 않고, 저장 창에 적혀 있던 내용 전부로 되살린다 (주소도 제목도 없는 빈 항목이 생기지 않는다).
+    await away(third.page);
+    await purgeElsewhere("purged-late");
+    await third.page.goto(share("purged-late", "", hasty.url));
+    await third.page.waitForSelector("#editorDialog[open]");
+    assert.equal(await third.page.textContent("#editorTitle"), "즐겨찾기 고치기", "받아 오기 전에는 저장되어 있는 줄 안다");
+    assert.equal(await third.page.inputValue("#editorItemTitle"), "다른 기기가 완전히 지울 글");
+    await third.page.click("#editorSave");
+    await quickNotice(third.page, "저장했습니다");
+    assert.deepEqual(
+      (await row("purged-late")).map((r) => [r.title, r.deleted]),
+      [["다른 기기가 완전히 지울 글", false]],
+    );
+    assert.equal((await rows(user, COLUMNS)).filter((r) => r.url === "https://deleted.invalid/").length, 0, "비워진 채 되살아난 줄이 없다");
+    assert.equal((await rows(user, COLUMNS)).length, 7, "새 줄을 만들지 않고 그 줄에 다시 적었다");
 
     // 7) 올리지 못하고 있는 사이에 다른 기기에서 지운 것이 이기면: 연결이 돌아와도 '저장했다'고 고쳐 알리지 않는다.
     own.state.delayMs = 0;
@@ -3169,6 +3216,500 @@ test("앱을 열다가 멈추면 '여는 중…'에 머물지 않고 새로 고�
   await three.context.close();
 });
 
+test("휴지통 비우기: 지운 항목의 내용이 서버에서도 비워지고, 다른 기기의 휴지통에서도 사라진다", async () => {
+  const user = freshUser();
+  const PURGED = "https://deleted.invalid/";
+  // 40일 전에 지워 휴지통에는 보이지 않지만, 내용은 서버에 남아 있는 항목
+  await asUser(db.pool, user.id, (c) =>
+    c.query(
+      `insert into public.storage_items (id, url, title, note, created_at, edited_at, deleted_at)
+       values (gen_random_uuid(), 'https://example.com/long-gone', '오래전에 지운 글', '남아 있던 메모',
+               now() - interval '90 days', now() - interval '40 days', now() - interval '40 days')`,
+    ),
+  );
+  const mac = await device();
+  const phone = await device({ viewport: { width: 412, height: 915 }, isMobile: true, hasTouch: true });
+  const phoneNav = async (selector) => {
+    await phone.page.click("#navToggle");
+    await phone.page.click(selector);
+  };
+  await login(mac.page, user);
+  for (const n of [1, 2, 3, 4, 5]) await add(mac.page, { url: `https://example.com/secret-${n}`, title: `글 ${n}`, note: `메모 ${n}`, tags: "비밀" });
+  await waitRows(user, (r) => r.length === 6, "서버에 여섯 줄");
+
+  // 휴지통이 비어 있으면 비우는 단추가 없다 (40일 전에 지운 것은 휴지통에 보이지 않는다)
+  await mac.page.click('#navTrash [data-view="trash"]');
+  await waitTitles(mac.page, []);
+  assert.equal(await mac.page.isHidden("#trashEmpty"), true);
+
+  // 넷을 지운다
+  await mac.page.click('#navViews [data-view="all"]');
+  await waitTitles(mac.page, ["글 5", "글 4", "글 3", "글 2", "글 1"]);
+  await mac.page.click("#selectButton");
+  for (const n of [1, 2, 3, 4]) await mac.page.click(`#list .item:nth-child(${n})`);
+  await mac.page.click("#bulkDelete");
+  await waitTitles(mac.page, ["글 1"]);
+  await waitRows(user, (r) => r.filter((x) => x.deleted).length === 5, "지운 표시가 서버에");
+
+  await mac.page.click('#navTrash [data-view="trash"]');
+  await waitTitleSet(mac.page, ["글 2", "글 3", "글 4", "글 5"]);
+  assert.match(await mac.page.textContent("#scopeHint"), /30일 동안 여기에 보이고.*휴지통을 비우면 되살릴 수 없습니다/);
+  assert.equal(await mac.page.isVisible("#trashEmpty"), true);
+
+  // 다른 기기도 같은 휴지통을 본다
+  await login(phone.page, user);
+  await phoneNav('#navTrash [data-view="trash"]');
+  await waitTitleSet(phone.page, ["글 2", "글 3", "글 4", "글 5"]);
+
+  // 1) 고른 것만 완전히 지우기. 취소하면 아무 일도 없다.
+  await mac.page.click("#selectButton");
+  await mac.page.click(itemRow("글 2"));
+  assert.equal(await mac.page.isHidden("#trashEmpty"), true, "고르는 동안에는 '휴지통 비우기'를 감춘다");
+  await mac.page.click("#bulkPurge");
+  await mac.page.waitForSelector("#askDialog[open]");
+  assert.equal(await mac.page.textContent("#askTitle"), "완전히 지우기");
+  assert.equal(await mac.page.textContent("#askMessage"), "고른 항목 1개를 완전히 지웁니다. 되돌릴 수 없습니다.");
+  assert.equal(await mac.page.textContent("#askOk"), "완전히 지우기");
+  await mac.page.click("#askCancel");
+  await closed(mac.page, "askDialog");
+  assert.equal(await mac.page.textContent("#bulkCount"), "1개 선택");
+  assert.equal((await rows(user)).filter((x) => x.url === PURGED).length, 0);
+  await mac.page.click("#bulkPurge");
+  await mac.page.waitForSelector("#askDialog[open]");
+  await mac.page.click("#askOk");
+  await closed(mac.page, "askDialog");
+  await waitTitleSet(mac.page, ["글 3", "글 4", "글 5"]);
+  await mac.page.waitForFunction(() => document.querySelector("#toasts").textContent.includes("1개를 완전히 지웠습니다"));
+  assert.equal(await mac.page.isHidden("#bulkBar"), true, "지운 뒤에는 고르기를 끝낸다");
+
+  // 서버의 줄은 남고 내용만 비워진다
+  const columns = "url, title, note, tags, is_reading, deleted_at is not null as deleted";
+  let saved = await waitRowsWith(user, columns, (r) => r.filter((x) => x.url === PURGED).length === 1, "비운 줄이 서버에");
+  assert.equal(saved.length, 6, "줄은 없어지지 않는다");
+  assert.deepEqual(
+    saved.find((x) => x.url === PURGED),
+    { url: PURGED, title: "", note: "", tags: [], is_reading: false, deleted: true },
+  );
+  assert.ok(!JSON.stringify(saved).includes("secret-2") && !JSON.stringify(saved).includes("메모 2"), "지운 내용은 서버에 남지 않는다");
+
+  // 다른 기기의 휴지통에서도 사라진다
+  await syncNow(phone.page);
+  await waitTitleSet(phone.page, ["글 3", "글 4", "글 5"]);
+
+  // 2) 찾는 낱말로 목록을 좁혀 두어도 휴지통 전체를 비운다. 몇 개인지 그대로 알린다.
+  await mac.page.fill("#searchInput", "글 4");
+  await waitTitles(mac.page, ["글 4"]);
+  await mac.page.click("#trashEmpty");
+  await mac.page.waitForSelector("#askDialog[open]");
+  assert.equal(await mac.page.textContent("#askTitle"), "휴지통 비우기");
+  assert.equal(
+    await mac.page.textContent("#askMessage"),
+    "휴지통의 항목 3개를 완전히 지웁니다. 되돌릴 수 없습니다. 찾은 것만이 아니라 휴지통에 있는 전부입니다.",
+  );
+  await mac.page.click("#askCancel");
+  await closed(mac.page, "askDialog");
+  await mac.page.fill("#searchInput", "");
+  await waitTitleSet(mac.page, ["글 3", "글 4", "글 5"]);
+
+  // 3) 확인 창이 떠 있는 사이 다른 기기에서 되살린 항목은 지우지 않는다.
+  //    이 기기는 그것을 아직 받지 못했다. '완전히 지우기'를 누르면 서버의 지금 내용을 먼저 받고 나서 비운다.
+  await mac.page.click("#trashEmpty");
+  await mac.page.waitForSelector("#askDialog[open]");
+  assert.equal(await mac.page.textContent("#askMessage"), "휴지통의 항목 3개를 완전히 지웁니다. 되돌릴 수 없습니다.");
+  await phone.page.click(`${itemRow("글 3")} [data-act="restore"]`);
+  await waitRowsWith(user, "title, deleted_at is not null as deleted", (r) => r.some((x) => x.title === "글 3" && !x.deleted), "되살린 것이 서버에");
+  // (이 기기가 그 사이 저절로 맞췄는지는 여기서 따지지 않는다. 2분에 한 번은 저절로 맞추기 때문이다.)
+  await mac.page.click("#askOk");
+  await closed(mac.page, "askDialog");
+  await waitTitles(mac.page, []);
+  await mac.page.waitForFunction(() => document.querySelector("#toasts").textContent.includes("2개를 완전히 지웠습니다"));
+  assert.match(await mac.page.textContent("#emptyState"), /휴지통이 비어 있습니다/);
+  assert.equal(await mac.page.isHidden("#trashEmpty"), true);
+  assert.equal(await mac.page.textContent("#navTrash .nav-count"), "0", "왼쪽 메뉴의 휴지통 숫자도 0 이 된다");
+
+  // 서버: 지우지 않은 글 1 과 되살린 글 3 은 그대로다. 나머지는 비워졌고, 40일 전에 지운 것도 함께 비워졌다.
+  saved = await waitRowsWith(user, columns, (r) => r.filter((x) => x.url === PURGED).length === 4, "비운 줄들이 서버에");
+  assert.equal(saved.length, 6);
+  assert.deepEqual(
+    saved.filter((x) => x.url !== PURGED).map((x) => [x.url, x.title, x.note, x.tags, x.deleted]),
+    [
+      ["https://example.com/secret-1", "글 1", "메모 1", ["비밀"], false],
+      ["https://example.com/secret-3", "글 3", "메모 3", ["비밀"], false],
+    ],
+  );
+  for (const row of saved.filter((x) => x.url === PURGED)) assert.deepEqual([row.title, row.note, row.tags, row.deleted], ["", "", [], true]);
+  assert.ok(!/long-gone|오래전에 지운 글|남아 있던 메모/.test(JSON.stringify(saved)), "휴지통 기간이 지난 것의 내용도 남지 않는다");
+
+  // 다른 기기: 휴지통이 비고, 되살린 글은 남아 있다
+  await syncNow(phone.page);
+  await waitTitles(phone.page, []);
+  await phoneNav('#navViews [data-view="all"]');
+  await waitTitles(phone.page, ["글 3", "글 1"]);
+
+  // 4) 방금 지운 것의 '실행 취소'가 아직 떠 있어도, 휴지통을 비우면 거둔다 (완전히 지운 것은 되돌릴 수 없다)
+  await mac.page.click('#navViews [data-view="all"]');
+  await mac.page.click(`${itemRow("글 1")} [data-act="edit"]`);
+  await mac.page.click("#editorDelete");
+  await mac.page.waitForSelector(".toast button");
+  await mac.page.click('#navTrash [data-view="trash"]');
+  await mac.page.click("#trashEmpty");
+  await mac.page.waitForSelector("#askDialog[open]");
+  assert.equal(await mac.page.textContent("#askMessage"), "휴지통의 항목 1개를 완전히 지웁니다. 되돌릴 수 없습니다.");
+  await mac.page.click("#askOk");
+  await closed(mac.page, "askDialog");
+  await mac.page.waitForFunction(() => document.querySelector("#toasts").textContent.includes("1개를 완전히 지웠습니다"));
+  assert.equal(await mac.page.$$eval("#toasts button", (n) => n.length), 0, "'실행 취소'가 남아 있지 않다");
+  await waitRowsWith(user, columns, (r) => r.filter((x) => x.url === PURGED).length === 5, "마지막으로 비운 줄이 서버에");
+  await mac.context.close();
+  await phone.context.close();
+});
+
+test("고치는 창을 열어 둔 사이 다른 기기에서 완전히 지운 항목을 저장하면, 창에 적힌 내용 그대로 다시 저장된다", async () => {
+  const user = freshUser();
+  const mac = await device();
+  const other = await device();
+  await login(mac.page, user);
+  await add(mac.page, { url: "https://example.com/keep", title: "창에 띄워 둔 글", note: "메모", folder: "개발", tags: "a, b" });
+  await waitRows(user, (r) => r.length === 1, "서버에 한 줄");
+  await phase(mac.page, "idle");
+  await login(other.page, user);
+  await waitTitles(other.page, ["창에 띄워 둔 글"]);
+
+  await mac.page.click('#list .item [data-act="edit"]');
+  await mac.page.waitForSelector("#editorDialog[open]");
+
+  // 다른 기기가 그 항목을 지우고 휴지통을 비운다
+  await other.page.click('#list .item [data-act="edit"]');
+  await other.page.click("#editorDelete");
+  await waitTitles(other.page, []);
+  await other.page.click('#navTrash [data-view="trash"]');
+  await other.page.click("#trashEmpty");
+  await other.page.waitForSelector("#askDialog[open]");
+  await other.page.click("#askOk");
+  await closed(other.page, "askDialog");
+  await waitRowsWith(user, "url", (r) => r[0].url === "https://deleted.invalid/", "비운 줄이 서버에");
+
+  // 이 기기가 그것을 받는다. 창은 그대로 떠 있다.
+  await mac.page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await mac.page.waitForFunction(() => document.querySelectorAll("#list .item").length === 0);
+  assert.equal(await mac.page.inputValue("#editorUrl"), "https://example.com/keep");
+
+  // 제목만 고쳐 저장한다. 비워진 줄에 바꾼 칸만 얹지 않고, 창에 적힌 내용 전부가 들어간다.
+  await mac.page.fill("#editorItemTitle", "고쳐서 저장한 글");
+  await mac.page.click("#editorSave");
+  await closed(mac.page, "editorDialog");
+  const saved = await waitRowsWith(
+    user,
+    "url, title, note, folder, tags, deleted_at is not null as deleted",
+    (r) => r[0].title === "고쳐서 저장한 글",
+    "다시 저장한 내용이 서버에",
+  );
+  assert.deepEqual(saved, [{ url: "https://example.com/keep", title: "고쳐서 저장한 글", note: "메모", folder: "개발", tags: ["a", "b"], deleted: false }]);
+  await waitTitles(mac.page, ["고쳐서 저장한 글"]);
+  await syncNow(other.page);
+  await other.page.click('#navViews [data-view="all"]');
+  await waitTitles(other.page, ["고쳐서 저장한 글"]);
+  await mac.context.close();
+  await other.context.close();
+});
+
+/** 가져오기 창의 숫자들: [["파일에서 찾은 항목", "17개"], …] */
+const importSummary = (page) => page.$$eval("#importSummary dt", (nodes) => nodes.map((dt) => [dt.textContent, dt.nextElementSibling.textContent]));
+
+/**
+ * work 를 하는 동안, 이 기기에서 한 변경을 기기 안 보관소에 적는 일(js/core/store.js 의 applyPlan)이 실패하게 한다.
+ * 저장 공간이 가득 찬 기기를 흉내 낸다. 서버와 맞추며 적는 일은 건드리지 않는다.
+ * 앱은 적지 못한 까닭을 기록(console.error)에 남긴다. 일부러 낸 것이므로 마지막 시험이 세는 문제에서 뺀다.
+ */
+async function failLocalWrites(page, work) {
+  const before = problems.length;
+  const logged = page.waitForEvent("console", (msg) => msg.type() === "error");
+  logged.catch(() => {});
+  await page.evaluate(() => {
+    const real = IDBDatabase.prototype.transaction;
+    window.realTransaction = real;
+    IDBDatabase.prototype.transaction = function (names, mode, ...rest) {
+      const list = [].concat(names);
+      if (mode === "readwrite" && list.includes("items") && list.includes("folders")) {
+        throw new DOMException("시험: 저장 공간이 가득 찼다", "QuotaExceededError");
+      }
+      return real.call(this, names, mode, ...rest);
+    };
+  });
+  let added = [];
+  try {
+    await work();
+    await logged;
+  } finally {
+    await page.evaluate(() => {
+      IDBDatabase.prototype.transaction = window.realTransaction;
+      delete window.realTransaction;
+    });
+    added = problems.splice(before);
+  }
+  assert.equal(added.length, 1, `앱이 남긴 기록은 적지 못했다는 것 하나다: ${added.join(" | ")}`);
+  assert.match(added[0], /저장 공간이 가득 찼다|QuotaExceededError/);
+}
+
+/** 설정 창에서 가져올 파일을 고르고, 가져오기 창이 뜨기를 기다린다 */
+async function pickImportFile(page, name, text) {
+  if (!(await page.isVisible("#settingsDialog"))) await page.click("#settingsButton");
+  await page.setInputFiles("#importFile", { name, mimeType: "text/html", buffer: Buffer.from(text) });
+  await page.waitForSelector("#importDialog[open]", { timeout: 30000 });
+}
+
+test("Edge 즐겨찾기 한꺼번에 옮기기: 내보낸 파일 하나로 폴더와 링크가 그대로 들어오고, 다른 기기에도 같게 보인다", async () => {
+  const user = freshUser();
+  const pc = await device();
+  await login(pc.page, user);
+  await add(pc.page, { url: "https://naver.com/", title: "이미 있던 네이버" });
+  await waitRows(user, (r) => r.length === 1, "있던 항목이 서버에");
+
+  // 설정의 '가져오기'에 옮기는 순서가 적혀 있다 (평소에는 접혀 있다)
+  await pc.page.click("#settingsButton");
+  assert.equal(await pc.page.isVisible("#edgeGuide ol"), false);
+  assert.equal(await pc.page.textContent("#edgeGuide summary"), "Edge 즐겨찾기 한꺼번에 옮기기");
+  await pc.page.click("#edgeGuide summary");
+  const steps = await pc.page.$$eval("#edgeGuide ol > li", (nodes) => nodes.map((li) => li.textContent.replace(/\s+/g, " ").trim()));
+  assert.equal(steps.length, 4);
+  assert.match(steps[0], /^Edge 에서 즐겨찾기를 엽니다\. Ctrl \+ Shift \+ O$/);
+  assert.match(steps[1], /… 단추를 누르고 '즐겨찾기 내보내기'를 고릅니다/);
+  assert.match(steps[2], /^파일을 저장합니다/);
+  assert.match(steps[3], /^이 화면의 '파일 고르기'를 누르고, 방금 저장한 파일을 고릅니다/);
+
+  // Edge 가 내보낸 파일을 고른다. 무엇이 들어가고 무엇을 왜 빼는지 먼저 보여 준다.
+  await pickImportFile(pc.page, "favorites_12_28_26.html", edgeSample());
+  assert.deepEqual(await importSummary(pc.page), [
+    ["파일에서 찾은 항목", "17개"],
+    ["새로 넣을 항목", "10개"],
+    ["보관함에 이미 있는 주소 (넣지 않음)", "2개"],
+    ["파일 안에서 겹치는 주소 (하나만 넣음)", "1개"],
+    ["웹 주소가 아닌 것 (넣지 않음)", "4개"],
+    ["새로 만들 폴더", "15개"],
+    ["이름이 너무 길어 줄일 폴더", "1개"],
+  ]);
+  // '즐겨찾기 모음' 폴더를 풀지 고를 수 있다 (기본은 풀지 않는다). 고르면 만들 폴더의 수가 바로 바뀐다.
+  assert.equal(await pc.page.isVisible("#importUnwrapField"), true);
+  assert.equal(await pc.page.isChecked("#importUnwrap"), false);
+  assert.equal(await pc.page.textContent("#importUnwrapLabel"), "'즐겨찾기 모음' 폴더를 풀어 그 안의 폴더를 맨 위에 두기");
+  await pc.page.check("#importUnwrap");
+  assert.deepEqual((await importSummary(pc.page))[5], ["새로 만들 폴더", "14개"]);
+  await pc.page.fill("#importPrefix", "옮긴 것");
+  assert.deepEqual((await importSummary(pc.page))[5], ["새로 만들 폴더", "15개"]);
+  await pc.page.uncheck("#importUnwrap");
+  assert.deepEqual((await importSummary(pc.page))[5], ["새로 만들 폴더", "16개"]);
+  await pc.page.fill("#importPrefix", "");
+  assert.deepEqual((await importSummary(pc.page))[5], ["새로 만들 폴더", "15개"]);
+  await pc.page.screenshot({ path: OUT + "desktop-import-edge.png" });
+
+  // 기기에 적지 못하면(저장 공간이 가득 찼을 때) 창을 닫지 않고 창 안에 알린다. 반만 들어가는 일도 없다.
+  assert.equal(await pc.page.isHidden("#importError"), true);
+  await failLocalWrites(pc.page, async () => {
+    await pc.page.click("#importConfirm");
+    await pc.page.waitForSelector("#importError:not([hidden])");
+  });
+  assert.equal(await pc.page.textContent("#importError"), "기기에 저장하지 못했습니다. 저장 공간을 확인해 주세요.");
+  assert.equal(await pc.page.isVisible("#importDialog[open]"), true, "창은 그대로 떠 있다");
+  assert.equal(await pc.page.isEnabled("#importConfirm"), true, "다시 누를 수 있다");
+  assert.equal(await pc.page.textContent("#listCount"), "1개", "하나도 들어가지 않았다");
+  assert.doesNotMatch(await pc.page.textContent("#toasts"), /저장하지 못했습니다/, "창에 가려 보이지 않는 아래쪽 알림으로 알리지 않는다");
+  await pc.page.screenshot({ path: OUT + "desktop-import-failed.png" });
+
+  // 다시 누르면 들어간다
+  await pc.page.click("#importConfirm");
+  await closed(pc.page, "importDialog");
+  await closed(pc.page, "settingsDialog");
+  assert.match(await pc.page.textContent("#toasts"), /10개를 가져오고, 폴더 15개를 만들었습니다/);
+  await pc.page.waitForFunction(() => document.querySelector("#listCount").textContent === "11개");
+
+  // 폴더 나무: Edge 에 있던 모양 그대로다. 빈 폴더도 있고, 이름의 빗금은 '-' 로 바뀌었고, 너무 긴 경로는 200자에서 잘렸다.
+  const long = LONG_NAMES.map((_, n) => "즐겨찾기 모음/" + LONG_NAMES.slice(0, n + 1).join("/"));
+  const cut = long[3] + "/5단계 마마마마";
+  assert.equal(Array.from(cut).length, 200);
+  const tree = [
+    "기타의 빈 폴더",
+    "쇼핑",
+    "즐겨찾기 모음",
+    ...long.slice(0, 4),
+    cut,
+    "즐겨찾기 모음/개발",
+    "즐겨찾기 모음/개발/빈 폴더",
+    "즐겨찾기 모음/개발/웹",
+    "즐겨찾기 모음/개발/웹/깊은 곳",
+    "즐겨찾기 모음/개발/웹/깊은 곳/더 깊은 곳",
+    "즐겨찾기 모음/읽을거리-나중에",
+    `즐겨찾기 모음/Q&A <모음> 'x' "y"`,
+  ];
+  await openFolders(pc.page);
+  const shown = await managed(pc.page);
+  assert.deepEqual([...shown].sort(), [...tree].sort());
+  // 폴더의 순서는 파일의 순서가 아니라 가나다순이다 (파일에는 즐겨찾기 모음, 쇼핑, 기타의 빈 폴더 순으로 적혀 있다)
+  assert.deepEqual(shown.filter((path) => !path.includes("/")), ["기타의 빈 폴더", "쇼핑", "즐겨찾기 모음"]);
+  await pc.page.screenshot({ path: OUT + "desktop-import-edge-folders.png" });
+  await closeFolders(pc.page);
+
+  // 서버: 링크마다 제 폴더에 들어 있고, Edge 에 저장한 날짜가 남아 있다
+  const saved = await waitRowsWith(user, "title, folder, url, created_at, source", (r) => r.length === 11, "가져온 항목이 서버에");
+  assert.deepEqual(
+    Object.fromEntries(saved.map((row) => [row.title, row.folder])),
+    {
+      "이미 있던 네이버": "",
+      "MDN Web Docs": "즐겨찾기 모음/개발",
+      [`React – 'Hooks' & "State" <가이드>`]: "즐겨찾기 모음/개발",
+      "CSS 그리드": "즐겨찾기 모음/개발/웹",
+      "아주 깊이 든 글": "즐겨찾기 모음/개발/웹/깊은 곳/더 깊은 곳",
+      "개구리 - 위키백과": "즐겨찾기 모음/읽을거리-나중에",
+      "스택 오버플로": `즐겨찾기 모음/Q&A <모음> 'x' "y"`,
+      "경로가 한도에 드는 글": long[3],
+      "경로가 넘치는 글": cut,
+      "기타에 그냥 둔 글": "",
+      장바구니: "쇼핑",
+    },
+  );
+  const mdn = saved.find((row) => row.title === "MDN Web Docs");
+  assert.deepEqual([mdn.url, mdn.created_at.toISOString(), mdn.source], ["https://developer.mozilla.org/ko/", "2023-03-28T10:40:10.000Z", "import"]);
+  assert.ok(!saved.some((row) => /^(edge|javascript|file|ftp):/.test(row.url)), "웹 주소가 아닌 것은 들어가지 않는다");
+  const folders = await waitFolders(user, (list) => list.length === 15, "폴더 목록이 서버에");
+  assert.deepEqual(livePaths(folders), [...tree].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)));
+  await phase(pc.page, "idle");
+  assert.equal(await pc.page.isHidden("#banner"), true, "올리다 생긴 문제가 없다");
+
+  // 왼쪽 메뉴에서 폴더를 눌러 들어가 본다. 빈 폴더는 비어 있다.
+  await pc.page.click('#navFolders [data-toggle="즐겨찾기 모음"]');
+  await pc.page.click('#navFolders [data-toggle="즐겨찾기 모음/개발"]');
+  await pc.page.click('#navFolders [data-folder="즐겨찾기 모음/개발"]');
+  await waitTitles(pc.page, ["아주 깊이 든 글", "CSS 그리드", `React – 'Hooks' & "State" <가이드>`, "MDN Web Docs"], "개발 폴더와 그 아래 폴더의 것 (Edge 에 저장한 날짜의 최근 순)");
+  await pc.page.click('#navFolders [data-folder="즐겨찾기 모음/개발/빈 폴더"]');
+  await waitTitles(pc.page, []);
+  assert.equal(await pc.page.textContent("#listTitle"), "즐겨찾기 모음 / 개발 / 빈 폴더");
+
+  // 다른 기기(휴대폰)에도 같은 폴더와 링크가 보인다
+  const phone = await device({ viewport: { width: 412, height: 915 }, isMobile: true, hasTouch: true });
+  await login(phone.page, user);
+  await phone.page.waitForFunction(() => document.querySelector("#listCount").textContent === "11개");
+  await openFolders(phone.page);
+  assert.deepEqual(await managed(phone.page), shown);
+  await closeFolders(phone.page);
+  await phone.page.click("#navToggle");
+  await phone.page.waitForSelector("#sidebar.open");
+  await phone.page.click('#navFolders [data-toggle="즐겨찾기 모음"]');
+  await phone.page.click('#navFolders [data-toggle="즐겨찾기 모음/개발"]');
+  await phone.page.click('#navFolders [data-folder="즐겨찾기 모음/개발/웹"]');
+  await waitTitles(phone.page, ["아주 깊이 든 글", "CSS 그리드"]);
+  await phone.context.close();
+
+  // 같은 파일을 다시 고르면 넣을 링크는 없다. 폴더도 이미 있어 할 일이 없으므로 '가져오기'를 누를 수 없다.
+  await pc.page.click('#navViews [data-view="all"]');
+  await pickImportFile(pc.page, "favorites_12_28_26.html", edgeSample());
+  assert.deepEqual(await importSummary(pc.page), [
+    ["파일에서 찾은 항목", "17개"],
+    ["새로 넣을 항목", "0개"],
+    ["보관함에 이미 있는 주소 (넣지 않음)", "13개"],
+    ["웹 주소가 아닌 것 (넣지 않음)", "4개"],
+    ["새로 만들 폴더", "0개"],
+    ["이름이 너무 길어 줄일 폴더", "1개"],
+  ]);
+  assert.equal(await pc.page.isDisabled("#importConfirm"), true);
+
+  // '즐겨찾기 모음'을 풀고 다른 폴더 아래에 넣기로 하면, 링크 없이 폴더만 새로 만든다
+  await pc.page.check("#importUnwrap");
+  await pc.page.fill("#importPrefix", "다시");
+  assert.deepEqual((await importSummary(pc.page))[4], ["새로 만들 폴더", "15개"]);
+  assert.equal(await pc.page.isDisabled("#importConfirm"), false);
+  await pc.page.click("#importConfirm");
+  await closed(pc.page, "importDialog");
+  assert.match(await pc.page.textContent("#toasts"), /폴더 15개를 만들었습니다/);
+  const all = await waitFolders(user, (list) => list.length === 30, "새 폴더들이 서버에");
+  const again = livePaths(all).filter((path) => path === "다시" || path.startsWith("다시/"));
+  assert.equal(again.length, 15);
+  assert.ok(again.includes("다시/개발/빈 폴더") && again.includes("다시/기타의 빈 폴더") && again.includes("다시/읽을거리-나중에"));
+  assert.ok(!again.some((path) => path.includes("즐겨찾기 모음")), "풀기로 한 폴더는 만들지 않는다");
+  assert.equal((await rows(user)).length, 11, "링크는 늘지 않는다");
+  await pc.context.close();
+});
+
+test("Edge 즐겨찾기 5,000개: 가져오기 창이 금방 뜨고, 나눠 올려 서버와 다른 기기에 모두 들어간다", async () => {
+  const user = freshUser();
+  const pc = await device();
+  await login(pc.page, user);
+  await phase(pc.page, "idle");
+  const text = edgeLarge({ total: 5000, folders: 50 });
+  const cdp = await pc.context.newCDPSession(pc.page);
+  await cdp.send("Performance.enable");
+  const heap = async () => {
+    const { metrics } = await cdp.send("Performance.getMetrics");
+    return Math.round(metrics.find((m) => m.name === "JSHeapUsedSize").value / 1e6);
+  };
+  const heapBefore = await heap();
+
+  // 파일을 고른 뒤 가져오기 창이 뜨기까지
+  let started = Date.now();
+  await pickImportFile(pc.page, "favorites_12_28_26.html", text);
+  const opened = Date.now() - started;
+  assert.deepEqual(await importSummary(pc.page), [
+    ["파일에서 찾은 항목", "5,000개"],
+    ["새로 넣을 항목", "5,000개"],
+    ["보관함에 이미 있는 주소 (넣지 않음)", "0개"],
+    ["웹 주소가 아닌 것 (넣지 않음)", "0개"],
+    ["새로 만들 폴더", "61개"],
+  ]);
+  // '넣을 폴더'에 글자를 넣을 때마다 숫자를 다시 적어도 버벅이지 않는다
+  started = Date.now();
+  await pc.page.type("#importPrefix", "Edge 에서 옮긴 것");
+  assert.deepEqual((await importSummary(pc.page))[4], ["새로 만들 폴더", "62개"]);
+  const typed = Date.now() - started;
+  await pc.page.fill("#importPrefix", "");
+
+  // '가져오기'를 누른 뒤 이 기기에 적고 목록에 보이기까지
+  server.state.log.length = 0;
+  started = Date.now();
+  await pc.page.click("#importConfirm");
+  await closed(pc.page, "importDialog");
+  await pc.page.waitForFunction(() => document.querySelector("#listCount").textContent === "5,000개", null, { timeout: 60000 });
+  const written = Date.now() - started;
+  const heapAfter = await heap();
+  assert.match(await pc.page.textContent("#toasts"), /5,000개를 가져오고, 폴더 61개를 만들었습니다/);
+
+  // 서버에 모두 올라가기까지. 100개씩 나눠 올린다.
+  const total = async () => Number((await db.pool.query("select count(*) from public.storage_items where user_id = $1", [user.id])).rows[0].count);
+  const until = Date.now() + 120000;
+  while ((await total()) < 5000 && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 250));
+  const pushed = Date.now() - started;
+  assert.equal(await total(), 5000, "모두 서버에 올라갔다");
+  await phase(pc.page, "idle", 120000);
+  const synced = Date.now() - started;
+  const pushes = server.state.log.filter((line) => line.startsWith("POST /rest/v1/storage_items")).length;
+  assert.equal(pushes, 50, "100개씩 50번에 나눠 올린다");
+  assert.equal(await pc.page.isHidden("#banner"), true, "올리다 생긴 문제가 없다");
+  await waitFolders(user, (list) => list.length === 61 && list.every((row) => !row.deleted), "폴더 목록이 서버에");
+  const sample = (await db.pool.query("select title, folder, url from public.storage_items where user_id = $1 and title = $2", [user.id, "글 00001 & 제목"])).rows;
+  assert.deepEqual(sample, [{ title: "글 00001 & 제목", folder: "즐겨찾기 모음/묶음 01/하위", url: "https://site0.example.com/page/1?ref=edge&n=1" }]);
+  await pc.page.click("#settingsButton");
+  assert.equal(await pc.page.isHidden("#settingsSyncDetail"), true, "올릴 것도, 올리지 못한 것도 남지 않았다");
+  await pc.page.click("#settingsDialog [data-close]");
+  await closed(pc.page, "settingsDialog");
+
+  // 다른 기기가 모두 받는다
+  const other = await device();
+  started = Date.now();
+  await login(other.page, user);
+  await other.page.waitForFunction(() => document.querySelector("#listCount").textContent === "5,000개", null, { timeout: 60000 });
+  const received = Date.now() - started;
+  await openFolders(other.page);
+  assert.equal((await managed(other.page)).length, 61);
+  await closeFolders(other.page);
+  console.log(
+    `      5,000개 가져오기: 파일 ${(text.length / 1e6).toFixed(1)}MB, 창이 뜨기까지 ${opened}ms, 폴더 이름 치기 ${typed}ms, 기기에 적고 보이기까지 ${written}ms, ` +
+      `서버에 다 올라가기까지 ${pushed}ms (맞추기가 끝나기까지 ${synced}ms, 올리기 ${pushes}번), 다른 기기가 받기까지 ${received}ms, 기억 공간 ${heapBefore}MB → ${heapAfter}MB`,
+  );
+  assert.ok(opened < 10000, `가져오기 창이 뜨기까지 ${opened}ms`);
+  assert.ok(typed < 10000, `폴더 이름 치기 ${typed}ms`);
+  assert.ok(written < 30000, `기기에 적기까지 ${written}ms`);
+  assert.ok(heapAfter < 600, `기억 공간 ${heapAfter}MB`);
+  await pc.context.close();
+  await other.context.close();
+});
+
 test("화면 모양: 휴대폰, 태블릿, 어두운 화면", async () => {
   const user = freshUser();
   const desktop = await device();
@@ -3272,6 +3813,98 @@ test("화면 모양: 휴대폰, 태블릿, 어두운 화면", async () => {
   await wideTablet.page.waitForFunction(() => document.querySelectorAll("#list .item").length === 5);
   await wideTablet.page.screenshot({ path: OUT + "tablet-landscape.png" });
   await wideTablet.context.close();
+});
+
+test("화면 모양: 휴지통 비우기와 Edge 가져오기 (휴대폰, 태블릿, 어두운 화면)", async () => {
+  const user = freshUser();
+  // 살아 있는 글 둘과, 지운 지 몇 시간 된 글 여섯
+  await asUser(db.pool, user.id, (c) =>
+    c.query(
+      `insert into public.storage_items (id, url, title, created_at, edited_at, deleted_at)
+       select gen_random_uuid(), 'https://example.com/trash/' || n,
+              case when n = 2 then '제목이 아주 길어서 두 줄로 넘어가는 지운 항목입니다 휴지통에서 어떻게 보이는지 확인합니다' else '글 ' || n end,
+              now() - (n || ' days')::interval, now() - (n || ' hours')::interval,
+              case when n <= 6 then now() - (n || ' hours')::interval end
+       from generate_series(1, 8) n`,
+    ),
+  );
+  const screens = [
+    { name: "phone", options: { viewport: { width: 412, height: 915 }, isMobile: true, hasTouch: true } },
+    { name: "phone-small", options: { viewport: { width: 360, height: 740 }, isMobile: true, hasTouch: true } },
+    { name: "tablet", options: { viewport: { width: 820, height: 1180 }, isMobile: true, hasTouch: true } },
+    { name: "desktop-dark", options: { colorScheme: "dark" } },
+  ];
+  for (const { name, options } of screens) {
+    const { context, page } = await device(options);
+    const { width, height } = page.viewportSize();
+    const inside = async (selector) => {
+      const box = await page.locator(selector).boundingBox();
+      assert.ok(box && box.x >= 0 && box.x + box.width <= width && box.y >= 0 && box.y + box.height <= height, `${name}: ${selector} 가 화면 안에 보인다: ${JSON.stringify(box)}`);
+    };
+    const fits = async (selector) =>
+      assert.equal(await page.$eval(selector, (el) => el.scrollWidth - el.clientWidth), 0, `${name}: ${selector} 가 가로로 넘치지 않는다`);
+    await login(page, user);
+    await page.waitForFunction(() => document.querySelectorAll("#list .item").length === 2);
+
+    // 휴지통: 비우는 단추, 확인 창, 골라서 완전히 지우기
+    if (await page.isVisible("#navToggle")) await page.click("#navToggle");
+    await page.click('#navTrash [data-view="trash"]');
+    await page.waitForFunction(() => document.querySelectorAll("#list .item").length === 6);
+    await page.waitForTimeout(400);
+    await inside("#trashEmpty");
+    await inside("#selectButton");
+    await fits("html");
+    await page.screenshot({ path: OUT + `${name}-trash.png` });
+    await page.click("#trashEmpty");
+    await page.waitForSelector("#askDialog[open]");
+    assert.equal(await page.textContent("#askMessage"), "휴지통의 항목 6개를 완전히 지웁니다. 되돌릴 수 없습니다.");
+    await inside("#askCancel");
+    await inside("#askOk");
+    await page.screenshot({ path: OUT + `${name}-trash-ask.png` });
+    await page.click("#askCancel");
+    await closed(page, "askDialog");
+    await page.click("#selectButton");
+    await page.click("#list .item:nth-child(1)");
+    await page.click("#list .item:nth-child(2)");
+    await page.waitForTimeout(300);
+    for (const id of ["bulkAll", "bulkRestore", "bulkPurge", "bulkDone"]) await inside("#" + id);
+    for (const id of ["bulkMove", "bulkReadOn", "bulkReadOff", "bulkDelete"]) assert.equal(await page.isHidden("#" + id), true, `${name}: 휴지통에서는 ${id} 가 없다`);
+    await fits("html");
+    await page.screenshot({ path: OUT + `${name}-trash-select.png` });
+    await page.click("#bulkDone");
+    await page.waitForSelector("#bulkBar", { state: "hidden" });
+
+    // 설정의 Edge 안내와 가져오기 창
+    await page.click("#settingsButton");
+    await page.click("#edgeGuide summary");
+    // 사람이 하듯 설정 창의 내용만 내려, 안내가 창의 위쪽에 오게 한다
+    await page.$eval("#edgeGuide", (el) => {
+      const body = el.closest(".dialog-body");
+      body.scrollTop += el.getBoundingClientRect().top - body.getBoundingClientRect().top - 16;
+    });
+    await page.waitForTimeout(200);
+    await fits("#settingsDialog .dialog-body");
+    await inside("#edgeGuide ol");
+    await page.screenshot({ path: OUT + `${name}-edge-guide.png` });
+    await pickImportFile(page, "favorites_12_28_26.html", edgeSample());
+    await fits("#importDialog .dialog-body");
+    await inside("#importUnwrap");
+    await inside("#importConfirm");
+    await page.screenshot({ path: OUT + `${name}-import.png` });
+    // 기기에 적지 못했을 때의 알림도 창 안에 들어온다
+    await failLocalWrites(page, async () => {
+      await page.click("#importConfirm");
+      await page.waitForSelector("#importError:not([hidden])");
+    });
+    await fits("#importDialog .dialog-body");
+    await inside("#importError");
+    await inside("#importConfirm");
+    await page.screenshot({ path: OUT + `${name}-import-failed.png` });
+    await page.click("#importDialog footer [data-close]");
+    await closed(page, "importDialog");
+    await context.close();
+  }
+  assert.equal((await rows(user)).filter((row) => row.deleted).length, 6, "보기만 했다 (지운 것은 그대로다)");
 });
 
 test("시험하는 동안 브라우저가 알린 문제가 없다", () => {

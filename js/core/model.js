@@ -172,6 +172,46 @@ export function isInTrash(item, nowMs = Date.now()) {
   return nowMs - Date.parse(item.deletedAt) < TRASH_DAYS * 86400000;
 }
 
+/**
+ * 완전히 지운 항목(휴지통 비우기)에 적는 표시.
+ *
+ * 서버의 줄은 없애지 않는다. 줄이 없어지면 다른 기기는 그 항목이 지워진 줄 모르고 다시 올린다.
+ * 대신 줄은 남긴 채 내용을 모두 비우고, 지운 때를 아주 오래전으로 적는다. 그러면 휴지통 기간이
+ * 한참 지난 항목이 되어 어느 기기에서도 보이지 않는다 (이 기능이 없던 옛 판의 앱에서도 그렇다).
+ * 주소 칸은 비울 수 없어(서버 제약) 실제로는 없는 주소를 적는다.
+ *
+ * 이 두 값은 바꾸면 안 된다. 이미 서버에 적힌 줄과 다른 기기가 이 값으로 '완전히 지운 줄'을 알아본다.
+ */
+export const PURGED_AT = "1970-01-01T00:00:00.000Z";
+export const PURGED_URL = "https://deleted.invalid/";
+
+/** 완전히 지운 항목인가 (내용을 비우고 표시해 둔 줄). 되살릴 내용이 남아 있지 않다. */
+export function isPurged(item) {
+  return item.deletedAt === PURGED_AT && item.url === PURGED_URL;
+}
+
+/** 항목을 완전히 지울 때 고칠 칸들 */
+export function purgePatch() {
+  return { url: PURGED_URL, title: "", note: "", folder: "", tags: [], isReading: false, deletedAt: PURGED_AT };
+}
+
+/**
+ * 완전히 지우기를 기기에 적을 때 쓰는 조각 (js/core/store.js 의 applyPlan 에 patch 로 넘긴다).
+ * 적는 순간 보관소에 들어 있는 항목을 보고 정한다: 지워져 있으면 내용을 비우고,
+ * 그 사이 되살렸거나 이미 비운 것이면 건드리지 않는다.
+ */
+export function purgeIfDeleted(now) {
+  return now.deletedAt && !isPurged(now) ? purgePatch() : null;
+}
+
+/**
+ * 되살리기를 기기에 적을 때 쓰는 조각. 적는 순간 지워져 있는 항목만 되살린다.
+ * 완전히 지운 항목은 건드리지 않는다. 되살릴 내용이 남아 있지 않아, 지운 표시만 걷으면 주소도 제목도 없는 빈 항목이 살아난다.
+ */
+export function restoreIfDeleted(now) {
+  return now.deletedAt && !isPurged(now) ? { deletedAt: null } : null;
+}
+
 /** 서버에 보내는 모양. 모든 항목이 같은 칸을 갖도록 항상 전부 채운다. */
 export function toRow(item) {
   return {

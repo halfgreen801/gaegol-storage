@@ -12,9 +12,15 @@ import {
   findProblem,
   fromRow,
   isInTrash,
+  isPurged,
   LIMITS,
   newId,
   nextEditedAt,
+  PURGED_AT,
+  PURGED_URL,
+  purgeIfDeleted,
+  purgePatch,
+  restoreIfDeleted,
   restoreItem,
   toRow,
   trashItem,
@@ -151,4 +157,83 @@ test("서버가 거절할 내용을 미리 찾는다", () => {
   assert.match(findProblem({ ...item, url: "" }), /주소/);
   assert.match(findProblem({ ...item, tags: Array(21).fill("t") }), /태그/);
   assert.match(findProblem({ ...item, editedAt: "엉터리" }), /날짜/);
+});
+
+test("완전히 지우기: 내용을 모두 비우고, 휴지통 기간이 한참 지난 항목으로 만든다", () => {
+  const item = createItem(
+    { url: "https://example.com/secret", title: "남기고 싶지 않은 글", note: "메모", folder: "개발/웹", tags: ["a", "b"], isReading: true },
+    T0,
+  ).item;
+  const trashed = trashItem(item, T0 + 1000);
+  const result = editItem(trashed, purgePatch(), T0 + 2000);
+  assert.equal(result.ok, true, "비울 때 적는 주소는 앱이 받아들이는 웹 주소다");
+  const purged = result.item;
+
+  assert.equal(purged.url, PURGED_URL);
+  assert.equal(purged.title, "");
+  assert.equal(purged.note, "");
+  assert.equal(purged.folder, "");
+  assert.deepEqual(purged.tags, []);
+  assert.equal(purged.isReading, false);
+  assert.equal(purged.readingAt, null);
+  assert.equal(purged.deletedAt, PURGED_AT);
+  assert.ok(!JSON.stringify(purged).includes("secret") && !JSON.stringify(purged).includes("남기고"), "앞의 내용은 어디에도 남지 않는다");
+
+  assert.equal(purged.id, item.id, "같은 줄이다 (새 줄을 만들지 않는다)");
+  assert.equal(purged.dirty, 1, "서버에 올릴 변경이다");
+  assert.ok(purged.editedAt > trashed.editedAt, "지운 것보다 나중에 고친 것으로 적혀 다른 기기에서도 이긴다");
+
+  assert.equal(isPurged(purged), true);
+  assert.equal(isInTrash(purged, T0 + 3000), false, "휴지통에 보이지 않는다");
+  assert.equal(findProblem(purged), null, "서버 제약에 걸리지 않는다");
+});
+
+test("완전히 지운 줄의 표시는 바뀌지 않는다 (다른 기기와 이미 적힌 줄이 이 값으로 알아본다)", () => {
+  assert.equal(PURGED_AT, "1970-01-01T00:00:00.000Z");
+  assert.equal(PURGED_URL, "https://deleted.invalid/");
+  assert.deepEqual(purgePatch(), {
+    url: "https://deleted.invalid/",
+    title: "",
+    note: "",
+    folder: "",
+    tags: [],
+    isReading: false,
+    deletedAt: "1970-01-01T00:00:00.000Z",
+  });
+});
+
+test("완전히 지운 줄 알아보기: 서버를 거쳐 와도 알아보고, 그냥 지운 항목과는 가린다", () => {
+  const item = createItem({ url: "https://example.com/a", title: "글" }, T0).item;
+  const purged = editItem(trashItem(item, T0 + 1000), purgePatch(), T0 + 2000).item;
+  // 서버는 때를 다른 모양의 글자로 돌려준다
+  const back = fromRow({ ...toRow(purged), deleted_at: "1970-01-01T00:00:00+00:00", rev: 9, updated_at: iso(T0 + 3000) });
+  assert.equal(isPurged(back), true);
+
+  assert.equal(isPurged(item), false);
+  assert.equal(isPurged(trashItem(item, T0 + 1000)), false, "휴지통에 있는 항목");
+  assert.equal(isPurged(trashItem(item, T0 - 400 * 86400000)), false, "오래전에 지워 휴지통에서 사라진 항목 (내용이 남아 있다)");
+  // 옛 판의 앱이 완전히 지운 줄을 되살렸다면 그것은 살아 있는 항목이다
+  assert.equal(isPurged(restoreItem(purged, T0 + 4000)), false);
+  // 지운 때만 같고 내용이 남아 있는 줄은 완전히 지운 줄이 아니다. 다시 비울 수 있어야 한다.
+  const half = { ...trashItem(item, T0 + 1000), deletedAt: PURGED_AT };
+  assert.equal(isPurged(half), false);
+  assert.deepEqual(purgeIfDeleted(half), purgePatch());
+});
+
+test("완전히 지우기는 적는 순간에 지워져 있는 항목만 비운다", () => {
+  const item = createItem({ url: "https://example.com/a", title: "글" }, T0).item;
+  const trashed = trashItem(item, T0 + 1000);
+  assert.equal(purgeIfDeleted(item), null, "살아 있는 항목 (그 사이 되살린 것)");
+  assert.deepEqual(purgeIfDeleted(trashed), purgePatch());
+  assert.deepEqual(purgeIfDeleted(trashItem(item, T0 - 400 * 86400000)), purgePatch(), "휴지통 기간이 지난 것도 비운다");
+  assert.equal(purgeIfDeleted(editItem(trashed, purgePatch(), T0 + 2000).item), null, "이미 비운 것은 다시 적지 않는다");
+});
+
+test("되살리기는 지워져 있는 항목만 되살리고, 완전히 지운 줄은 건드리지 않는다", () => {
+  const item = createItem({ url: "https://example.com/a", title: "글" }, T0).item;
+  const trashed = trashItem(item, T0 + 1000);
+  assert.equal(restoreIfDeleted(item), null, "살아 있는 항목");
+  assert.deepEqual(restoreIfDeleted(trashed), { deletedAt: null });
+  // '실행 취소'를 누르기 전에 다른 기기에서 휴지통을 비웠다. 지운 표시만 걷으면 주소도 제목도 없는 빈 항목이 살아난다.
+  assert.equal(restoreIfDeleted(editItem(trashed, purgePatch(), T0 + 2000).item), null);
 });

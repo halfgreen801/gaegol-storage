@@ -191,6 +191,54 @@ test("깨졌거나 꼬아 만든 큰 파일을 읽어도 멈추지 않는다", (
   assert.equal(entities.entries.length, 1);
 });
 
+test("폴더가 수만 겹으로 든 파일을 읽어도 멈추거나 기억 공간이 바닥나지 않는다", () => {
+  const nested = (depth, links) =>
+    "<DL><p>" + "<DT><H3>a</H3><DL><p>".repeat(depth) + '<DT><A HREF="https://ok.example/">x</A>'.repeat(links) + "</DL><p>".repeat(depth + 1);
+
+  // 폴더 경로는 200자까지라 100단계 남짓보다 깊은 폴더는 어차피 담지 못한다. 그보다 깊은 단계는 따라가지 않는다.
+  const some = parseBookmarksHtml(nested(300, 2), NOW);
+  assert.equal(some.entries.length, 2);
+  assert.ok(some.entries[0].folder.length >= 100 && some.entries[0].folder.length < 200, `따라간 단계: ${some.entries[0].folder.length}`);
+  assert.equal(some.folders.length, some.entries[0].folder.length, "따라간 단계까지만 폴더로 센다");
+  assert.equal(some.entries[1].folder, some.entries[0].folder, "같은 폴더의 항목은 같은 배열을 함께 쓴다");
+
+  // 고치기 전에는 단계 수 × 링크 수만큼 이름을 베껴, 1MB 남짓한 파일에도 기억 공간이 바닥났다.
+  const started = Date.now();
+  const deep = parseBookmarksHtml(nested(50000, 50000), NOW);
+  const ms = Date.now() - started;
+  assert.equal(deep.entries.length, 50000);
+  assert.ok(ms < 3000, `깊이 든 폴더: ${ms}ms`);
+
+  // 닫는 표시가 남아돌아도 맨 위로 돌아올 뿐이다
+  const extra = parseBookmarksHtml(`<DL><p><DT><H3>가</H3><DL><p></DL><p></DL><p></DL><p></DL><p><DT><A HREF="https://ok.example/">끝</A>`, NOW);
+  assert.deepEqual(extra.entries.map((e) => e.folder), [[]]);
+  assert.deepEqual(extra.folders, [["가"]]);
+});
+
+test("깊은 곳에 폴더를 수십만 개 넣은 파일도 금방 읽고, 폴더 경로로 바꾸는 일도 금방 끝난다", () => {
+  // 120단계 아래에 폴더 30만 개, 그 뒤에 링크 하나. 폴더마다 바깥부터의 이름 121개를 들고 있어야 한다면 3천6백만 칸이다.
+  const depth = 120;
+  const text =
+    "<DL><p>" +
+    "<DT><H3>a</H3><DL><p>".repeat(depth) +
+    "<DT><H3>b</H3><DL><p></DL><p>".repeat(300000) +
+    '<DT><H3>c</H3><DL><p><DT><A HREF="https://ok.example/in">안</A></DL><p><DT><A HREF="https://ok.example/out">밖</A>' +
+    "</DL><p>".repeat(depth + 1);
+  const started = Date.now();
+  const { entries, folders } = parseBookmarksHtml(text, NOW);
+  const plan = planImport([], entries, { nowMs: NOW, folders });
+  const ms = Date.now() - started;
+  // 한도를 두기 전에는 이 파일에 17초쯤 걸렸다
+  assert.ok(ms < 3000, `읽고 폴더 경로로 바꾸기: ${ms}ms`);
+
+  // 한도까지만 폴더로 세고, 그 뒤의 폴더에 든 것은 바깥 폴더에 든 것으로 본다. 링크는 잃지 않는다.
+  const slots = folders.reduce((sum, names) => sum + names.length, 0);
+  assert.ok(slots <= 200000, `폴더 이름 칸: ${slots}`);
+  assert.ok(folders.length > 1000 && folders.length < 5000, `폴더로 센 수: ${folders.length}`);
+  assert.deepEqual(entries.map((e) => [e.title, e.folder.length]), [["안", depth], ["밖", depth]]);
+  assert.equal(plan.items.length, 2);
+});
+
 test("내보내는 파일에는 웹 주소만 넣는다 (앱을 거치지 않고 들어온 줄 대비)", () => {
   const good = createItem({ url: "https://ok.example/", title: "멀쩡한 글" }, NOW).item;
   const items = [
@@ -215,7 +263,8 @@ test("가져오기 준비: 겹치는 주소와 웹 주소가 아닌 것을 뺀�
   ];
   const plan = planImport(existing, entries, { prefix: "Edge", nowMs: NOW });
   assert.equal(plan.invalid, 2, "javascript: 와 edge: 주소");
-  assert.equal(plan.duplicates, 2, "이미 있는 React, 파일 안에서 겹치는 글");
+  assert.equal(plan.duplicates, 1, "보관함에 이미 있는 React");
+  assert.equal(plan.repeated, 1, "파일 안에서 겹치는 글 (먼저 나온 것 하나만 넣는다)");
   assert.deepEqual(plan.items.map((i) => [i.title, i.folder]), [
     ['첫 글 <안내> & "참고"', "Edge/즐겨찾기 모음"],
     ["날짜 없는 글", "Edge/기타 즐겨찾기"],

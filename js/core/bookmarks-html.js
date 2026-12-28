@@ -84,15 +84,40 @@ function dateFromStamp(value, nowMs) {
 }
 
 /**
- * 즐겨찾기 파일을 읽어 { entries, folders } 를 돌려준다.
+ * 폴더 안의 폴더를 이 단계까지만 따라간다. 그보다 깊이 든 것은 이 단계의 폴더에 든 것으로 본다.
+ * 보관함의 폴더 경로는 200자까지라(model.js 의 LIMITS.folder) 100단계 남짓보다 깊은 폴더는 어차피 담지 못한다.
+ * 한도가 없으면 폴더가 수만 겹으로 든 파일(깨졌거나 꼬아 만든 것)을 읽다가 기억 공간이 바닥난다.
+ */
+const MAX_DEPTH = 128;
+/**
+ * 폴더 이름 칸의 한도. 폴더 하나는 제 깊이만큼의 칸을 쓴다 (바깥부터의 이름들을 폴더마다 들고 있으므로).
+ * 다 쓰면 그 뒤의 폴더는 따로 세지 않고, 그 안의 것은 바깥 폴더에 든 것으로 본다.
+ * 사람이 모은 즐겨찾기는 폴더가 수천 개여도 수만 칸이면 된다. 한도가 없으면 깊은 곳에 폴더를 수십만 개 넣은 파일
+ * (꼬아 만든 것)을 읽고 경로로 바꾸는 데 수십 초가 걸리고, 기억 공간도 수백 MB 를 쓴다.
+ */
+const MAX_FOLDER_SLOTS = 200000;
+const TOP = Object.freeze([]);
+
+/**
+ * 즐겨찾기 파일을 읽어 { entries, folders, toolbar } 를 돌려준다.
  * entries: [{ url, title, folder: ['단계1','단계2'], createdAt(ISO|null), note, tags: [] }]
+ * folders: 파일에 적힌 폴더 전부. 하나하나가 바깥부터의 이름들이다: [['즐겨찾기 모음'], ['즐겨찾기 모음','개발'], …]
+ *   링크가 하나도 없는 빈 폴더도 들어 있다 (entries 만으로는 빈 폴더를 알 수 없다).
+ * toolbar: 브라우저의 '즐겨찾기 모음'(주소창 아래 막대) 폴더의 이름들. 그런 폴더가 없으면 null.
+ *   Edge·Chrome·Firefox 는 그 폴더에 PERSONAL_TOOLBAR_FOLDER 표시를 붙여 내보낸다.
+ *
+ * 같은 폴더에 든 항목들의 folder 는 같은 배열 하나를 함께 가리킨다 (고칠 수 없게 얼려 둔다).
  */
 export function parseBookmarksHtml(text, nowMs = Date.now()) {
   const source = String(text ?? "");
   const lower = source.toLowerCase();
   const entries = [];
-  const stack = [];
-  let pendingFolder = null;
+  const folders = [];
+  let toolbar = null;
+  let slots = 0; // 지금까지 쓴 폴더 이름 칸 (MAX_FOLDER_SLOTS)
+  const outer = []; // 열려 있는 <DL> 마다 하나: 그 안으로 들어오기 전에 있던 폴더
+  let path = TOP; // 지금 들어와 있는 폴더 (바깥부터의 이름들)
+  let pendingFolder = null; // 방금 읽은 <H3> 의 폴더. 이어지는 <DL> 이 그 폴더의 안이다.
   let last = null;
   let i = 0;
   // 따옴표 짝이 안 맞는 줄에서는 꼬리표의 끝을 찾느라 파일 끝까지 헛돈다.
@@ -123,14 +148,23 @@ export function parseBookmarksHtml(text, nowMs = Date.now()) {
     if (name === "h3" && !closing) {
       const close = lower.indexOf("</h3", i);
       const stop = close === -1 ? source.length : close;
-      pendingFolder = decodeEntities(stripTags(source.slice(i, stop))).replace(/\s+/g, " ").trim();
+      const title = decodeEntities(stripTags(source.slice(i, stop))).replace(/\s+/g, " ").trim();
+      // 이름이 없는 폴더, 너무 깊이 든 폴더, 한도를 넘긴 뒤의 폴더는 따로 세지 않는다. 그 안의 것은 바깥 폴더에 든 것으로 본다.
+      const room = title && path.length < MAX_DEPTH && slots + path.length < MAX_FOLDER_SLOTS;
+      pendingFolder = room ? Object.freeze([...path, title]) : null;
+      if (pendingFolder) {
+        slots += pendingFolder.length;
+        folders.push(pendingFolder);
+        if (!toolbar && path === TOP && String(readAttributes(inner).personal_toolbar_folder).toLowerCase() === "true") toolbar = pendingFolder;
+      }
       i = stop;
       last = null;
     } else if (name === "dl") {
       if (closing) {
-        stack.pop();
+        path = outer.pop() ?? TOP;
       } else {
-        stack.push(pendingFolder);
+        outer.push(path);
+        if (pendingFolder) path = pendingFolder;
         pendingFolder = null;
       }
       last = null;
@@ -143,7 +177,7 @@ export function parseBookmarksHtml(text, nowMs = Date.now()) {
       last = {
         url: (attrs.href || "").trim(),
         title,
-        folder: stack.filter((part) => part !== null && part !== ""),
+        folder: path,
         createdAt: dateFromStamp(attrs.add_date, nowMs),
         note: "",
         tags: attrs.tags ? attrs.tags.split(",").map((t) => t.trim()).filter(Boolean) : [],
@@ -156,7 +190,7 @@ export function parseBookmarksHtml(text, nowMs = Date.now()) {
       i = stop;
     }
   }
-  return { entries };
+  return { entries, folders, toolbar };
 }
 
 /** 파일이 즐겨찾기 형식처럼 보이는가 (안내 문구용) */

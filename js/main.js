@@ -6,6 +6,7 @@ import { countTags, countViews, filterItems } from "./core/filter.js";
 import {
   adoptFolders,
   buildFolderTree,
+  chainOf,
   flattenTree,
   FOLDER_CODEC,
   FOLDER_NAME_MAX,
@@ -24,7 +25,19 @@ import {
 import { planImport } from "./core/importer.js";
 import { guessDevice, readIncoming, saveButtonCode, shortcutPrefix } from "./core/incoming.js";
 import { createDeviceKv } from "./core/device-kv.js";
-import { cleanFolder, cleanNote, cleanTags, cleanTitle, createItem, LIMITS, TRASH_DAYS } from "./core/model.js";
+import {
+  cleanFolder,
+  cleanNote,
+  cleanTags,
+  cleanTitle,
+  createItem,
+  isInTrash,
+  isPurged,
+  LIMITS,
+  purgeIfDeleted,
+  restoreIfDeleted,
+  TRASH_DAYS,
+} from "./core/model.js";
 import { createFolderRemote, createRemote, createWikiRemote } from "./core/remote-supabase.js";
 import { openStore } from "./core/store.js";
 import { RemoteError } from "./core/sync.js";
@@ -51,8 +64,8 @@ for (const id of [
   "quickView", "quickTitle", "quickText", "quickOpen",
   "appView", "navToggle", "searchInput", "syncButton", "syncText", "addButton", "settingsButton", "sidebar",
   "navViews", "navFolders", "navTags", "navTrash", "scrim", "banner", "listTitle", "listCount",
-  "folderManageButton", "folderManageHere", "sortSelect", "selectButton", "scopeHint", "list", "listSentinel", "emptyState",
-  "bulkBar", "bulkAll", "bulkCount", "bulkMove", "bulkReadOn", "bulkReadOff", "bulkRestore", "bulkDelete", "bulkDone",
+  "folderManageButton", "folderManageHere", "sortSelect", "trashEmpty", "selectButton", "scopeHint", "list", "listSentinel", "emptyState",
+  "bulkBar", "bulkAll", "bulkCount", "bulkMove", "bulkReadOn", "bulkReadOff", "bulkRestore", "bulkPurge", "bulkDelete", "bulkDone",
   "fab", "editorDialog", "editorForm", "editorTitle", "editorNotice", "editorUrl", "editorCopy", "editorUrlError",
   "editorItemTitle", "editorFolder", "editorNewFolder", "editorTags", "editorNote", "editorReading", "editorDelete", "editorSave",
   "folderOptions", "settingsDialog", "settingsSyncLine", "settingsSyncDetail", "syncNowButton", "retryFailedButton",
@@ -62,7 +75,8 @@ for (const id of [
   "shortcutAddress",
   "wikiSection", "wikiLine", "wikiFresh", "wikiKeyText", "wikiSecretLink", "wikiStepNew", "wikiStepReplace",
   "wikiCreateButton", "wikiClearButton", "wikiRetryButton", "wikiMac", "wikiTokenLink", "wikiMacCommand",
-  "settingsVersion", "importDialog", "importForm", "importSummary", "importPrefix", "importPrefixField", "importConfirm",
+  "settingsVersion", "importDialog", "importForm", "importSummary", "importPrefix", "importPrefixField",
+  "importUnwrap", "importUnwrapField", "importUnwrapLabel", "importUnwrapHint", "importError", "importConfirm",
   "foldersDialog", "foldersSetup", "foldersNotice", "foldersNew", "foldersResetOrder", "foldersHint", "foldersTree", "foldersEmpty",
   "foldersActions", "foldersPicked",
   "folderDeleteDialog", "folderDeleteForm", "folderDeleteMessage", "folderDeleteChoices", "folderDeleteLegend",
@@ -97,6 +111,14 @@ const ui = {
 };
 
 let editing = null; // { id, shown } 고치는 중인 항목과 창을 열 때 보여 준 내용. 새로 추가할 때는 id 가 null
+/**
+ * 가져오기 창에 띄워 둔 파일. 평소에는 null.
+ *   kind: 'html' 브라우저가 내보낸 즐겨찾기 파일 | 'backup' 개골저장소 백업 파일
+ *   entries: 파일에서 읽은 항목들
+ *   folders: 백업 파일에 적힌 폴더 목록 (빈 폴더와 순서를 되살리는 데 쓴다)
+ *   tree: 즐겨찾기 파일에 적힌 폴더들 (빈 폴더까지 그대로 만드는 데 쓴다). toolbar: 그 가운데 '즐겨찾기 모음' 폴더
+ *   counts: 창을 띄울 때 세어 둔 수 { fresh, duplicates, repeated, invalid }. '넣을 폴더'를 바꿔도 달라지지 않는다.
+ */
 let pendingImport = null;
 /**
  * 밖에서 들어온 저장 요청(저장 단추, 공유 목록, 단축어)으로 연 '저장 창'. 평소에는 null.
@@ -586,8 +608,11 @@ async function waitUploaded(id, until) {
   }
 }
 
-/** 저장 창에서 '저장'을 눌러 기기에 적은 뒤: 서버에 올리고 창을 떠난다. kind: 'saved' | 'kept' */
-async function finishQuick(id, kind) {
+/**
+ * 저장 창에서 '저장'을 눌러 기기에 적은 뒤: 서버에 올리고 창을 떠난다.
+ * kind: 'saved' | 'kept'. fields: 저장 창에 적혀 있던 내용 (readEditor 의 모양)
+ */
+async function finishQuick(id, kind, fields) {
   const current = quick;
   current.id = id;
   // 저장 단추를 누르는 사람은 곧 창을 떠난다. 그 전에 서버에 올려야 다른 기기에서 바로 보인다.
@@ -598,7 +623,9 @@ async function finishQuick(id, kind) {
     // 다른 기기에서 지운 것을 방금 받아 왔다 (받아 오기가 늦어 '저장'을 누를 때는 몰랐다).
     // 방금 '저장'을 눌렀으니 되살린다. 되살리기는 받아 온 삭제보다 늦은 시각으로 적히므로(nextEditedAt) 서버가 받는다.
     // 그래도 지워진 채라면(기기에 적지 못했거나, 그 사이 또 지웠다) 저장했다고 하지 않고 그렇다고 알린다.
-    const restored = await commitPatches([{ id, patch: (now) => (now.deletedAt ? { deletedAt: null } : null) }]);
+    // 완전히 지운 것이면(휴지통 비우기) 남은 내용이 없으므로, 저장 창에 적혀 있던 내용 전부로 되살린다.
+    const revive = (now) => (isPurged(now) ? { ...fields, deletedAt: null } : now.deletedAt ? { deletedAt: null } : null);
+    const restored = await commitPatches([{ id, patch: revive }]);
     if (quick !== current) return;
     kind = "saved";
     state = restored === null ? "trashed" : await waitUploaded(id, until);
@@ -1238,6 +1265,8 @@ function renderHead() {
   els.listCount.textContent = `${count(ui.list.length)}개`;
   els.folderManageHere.hidden = scope.type !== "folder" || ui.selecting;
   els.sortSelect.closest(".select").hidden = scope.type === "trash";
+  // 찾는 낱말로 목록을 좁혀 두었어도, 휴지통에 무언가 있으면 비울 수 있다.
+  els.trashEmpty.hidden = scope.type !== "trash" || ui.selecting || wholeTrash().length === 0;
   els.selectButton.hidden = ui.list.length === 0 && !ui.selecting;
   els.selectButton.setAttribute("aria-pressed", String(ui.selecting));
   els.selectButton.textContent = ui.selecting ? "선택 끝" : "선택";
@@ -1251,7 +1280,7 @@ function renderHead() {
     );
   } else if (scope.type === "trash" && ui.list.length) {
     els.scopeHint.hidden = false;
-    els.scopeHint.textContent = `지운 항목은 ${TRASH_DAYS}일 동안 여기에 보이고, 그 안에 되살릴 수 있습니다.`;
+    els.scopeHint.textContent = `지운 항목은 ${TRASH_DAYS}일 동안 여기에 보이고, 그 안에 되살릴 수 있습니다. 휴지통을 비우면 되살릴 수 없습니다.`;
   } else {
     els.scopeHint.hidden = true;
   }
@@ -1429,10 +1458,81 @@ async function trashItems(ids) {
 
 async function restoreItems(ids, { quiet = false } = {}) {
   if (!app || !ids.length) return;
-  const changed = await commitPatches(ids.map((id) => ({ id, patch: (now) => (now.deletedAt ? { deletedAt: null } : null) })));
+  // 적는 순간 지워져 있는 것만 되살린다. 그 사이 완전히 지운 항목은 되살릴 내용이 없으므로 건드리지 않는다.
+  const changed = await commitPatches(ids.map((id) => ({ id, patch: restoreIfDeleted })));
   if (changed?.length && !quiet) {
     toast(changed.length === 1 ? "되살렸습니다." : `${count(changed.length)}개를 되살렸습니다.`, { duration: 2500 });
   }
+}
+
+// ---------------------------------------------------------------- 완전히 지우기 (휴지통 비우기)
+//
+// 서버의 줄을 없애지 않고 내용만 비운다. 규칙은 js/core/model.js 의 PURGED_AT 에 있다.
+
+/**
+ * '완전히 지우기'를 누른 뒤, 비우기 전에 서버의 지금 내용을 받아 오기를 기다리는 가장 긴 시간.
+ * 다른 기기에서 방금 되살린 항목을 이 기기가 아직 모르는 채 비우면, 비운 쪽이 더 나중이라 그 내용이 어디에도 남지 않는다.
+ * 연결이 안 되면 이만큼만 기다리고, 이 기기가 아는 대로 비운다.
+ */
+const PURGE_PULL_WAIT = Number(config.pullWaitMs) || 3000;
+
+/** 지금 휴지통에 보이는 항목 전부 (찾는 낱말로 좁히지 않은 것) */
+function wholeTrash() {
+  return ui.all.filter((item) => isInTrash(item));
+}
+
+/**
+ * 지운 항목을 완전히 지울지 묻고, 그러라고 하면 지운다. 되돌릴 수 없으므로 몇 개인지 알리고 확인을 받는다.
+ * ids: 물을 때 알려 준 항목들. 알려 준 것만 지운다 (창이 떠 있는 사이 휴지통에 새로 들어온 것은 남는다).
+ * also: 묻지 않고 함께 비울 항목들 (휴지통 기간이 지나 화면에는 보이지 않는 것). 개수에는 넣지 않는다.
+ * 적는 순간에 지워져 있는 것만 비우므로, 창이 떠 있는 사이 되살린 항목은 그대로 남는다.
+ * 다른 기기에서 되살린 것도 남도록, 적기 직전에 서버와 한 번 맞춘다 (PURGE_PULL_WAIT).
+ * 돌려주는 값: 지웠으면 true
+ */
+async function askPurge({ title, message, ids, also = [] }) {
+  if (!app || !ids.length) return false;
+  let purged = 0;
+  const ok = await ask({
+    title,
+    message,
+    okText: "완전히 지우기",
+    danger: true,
+    run: async () => {
+      await Promise.race([app?.sync.request(), sleep(PURGE_PULL_WAIT)]);
+      const written = await commitPlan({ items: [...ids, ...also].map((id) => ({ id, patch: purgeIfDeleted })) });
+      // 아래쪽 알림은 이 창에 가려 보이지 않는다. 창 안에 적는다.
+      if (written === null) return SAVE_FAILED;
+      const told = new Set(ids);
+      purged = written ? written.items.filter((item) => told.has(item.id)).length : 0;
+      return "";
+    },
+  });
+  if (!ok || !app) return false;
+  // 방금 지운 것의 '실행 취소'가 아직 떠 있으면 거둔다. 완전히 지운 것은 되돌릴 수 없다.
+  for (const node of [...els.toasts.children]) if (node.querySelector("button")) node.remove();
+  toast(purged ? `${count(purged)}개를 완전히 지웠습니다.` : "완전히 지운 항목이 없습니다.");
+  return true;
+}
+
+async function emptyTrash() {
+  const ids = wholeTrash().map((item) => item.id);
+  // 휴지통 기간이 지나 보이지 않는 것도 기기와 서버에는 내용이 남아 있다. 비울 때 함께 비운다.
+  const also = ui.all.filter((item) => item.deletedAt && !isInTrash(item) && !isPurged(item)).map((item) => item.id);
+  let message = `휴지통의 항목 ${count(ids.length)}개를 완전히 지웁니다. 되돌릴 수 없습니다.`;
+  if (ui.query && ui.list.length !== ids.length) message += " 찾은 것만이 아니라 휴지통에 있는 전부입니다.";
+  // 휴지통이 비면 '휴지통 비우기' 단추도 사라진다.
+  if (await askPurge({ title: "휴지통 비우기", message, ids, also })) focusFallback(els.askDialog);
+}
+
+async function bulkPurge() {
+  // 고른 항목의 식별자만 기억한다. 창이 떠 있는 사이 되살린 것은 적을 때 걸러진다.
+  const ids = [...ui.selected];
+  const done = await askPurge({
+    title: "완전히 지우기",
+    message: `고른 항목 ${count(ids.length)}개를 완전히 지웁니다. 되돌릴 수 없습니다.`,
+    ids,
+  });
+  if (done) setSelecting(false);
 }
 
 // ---------------------------------------------------------------- 여러 개 선택
@@ -1472,7 +1572,8 @@ function renderBulk() {
   els.bulkReadOff.hidden = inTrash;
   els.bulkDelete.hidden = inTrash;
   els.bulkRestore.hidden = !inTrash;
-  for (const button of [els.bulkMove, els.bulkReadOn, els.bulkReadOff, els.bulkDelete, els.bulkRestore]) button.disabled = n === 0;
+  els.bulkPurge.hidden = !inTrash;
+  for (const button of [els.bulkMove, els.bulkReadOn, els.bulkReadOff, els.bulkDelete, els.bulkRestore, els.bulkPurge]) button.disabled = n === 0;
 }
 
 async function bulkMove() {
@@ -1915,7 +2016,12 @@ async function onFolderDeleteSubmit(event) {
 
 /** 폴더 관리 창이 닫혔는데 돌아갈 단추가 사라졌으면 (보던 폴더를 지운 경우 등) 눌림 자리를 보이는 단추에 둔다. */
 function onFoldersClosed() {
-  if (!app || !focusLost(els.foldersDialog)) return;
+  focusFallback(els.foldersDialog);
+}
+
+/** 방금 닫힌 창을 띄운 단추가 사라져 눌림 자리가 갈 곳을 잃었으면, 늘 보이는 단추에 둔다. */
+function focusFallback(closedDialog) {
+  if (!app || !focusLost(closedDialog)) return;
   const narrow = getComputedStyle(els.navToggle).display !== "none";
   (narrow ? els.navToggle : els.folderManageButton).focus();
 }
@@ -2076,7 +2182,7 @@ async function onEditorSubmit(event) {
     const saved = await commit([result.item]);
     if (saving) {
       if (!app || quick !== saving) return;
-      if (saved) finishQuick(result.item.id, "saved");
+      if (saved) finishQuick(result.item.id, "saved", fields);
       // 저장 창에서는 아래쪽 알림이 창에 가려 보이지 않는다. 창 안에 적는다.
       else stay(SAVE_FAILED);
       return;
@@ -2101,6 +2207,8 @@ async function onEditorSubmit(event) {
       id,
       patch: (now) => {
         // 고치는 사이 다른 기기에서 지웠더라도, 지금 저장하면 되살린다.
+        // 완전히 지운 것이면 남은 내용이 없다. 바꾼 칸만이 아니라 창에 적힌 내용 전부로 되살린다.
+        if (isPurged(now)) return { ...fields, deletedAt: null };
         const next = now.deletedAt ? { ...patch, deletedAt: null } : patch;
         return Object.keys(next).length ? next : null;
       },
@@ -2108,7 +2216,7 @@ async function onEditorSubmit(event) {
   ]);
   if (saving) {
     if (!app || quick !== saving) return;
-    if (changed !== null) finishQuick(id, changed.length ? "saved" : "kept");
+    if (changed !== null) finishQuick(id, changed.length ? "saved" : "kept", fields);
     else stay(SAVE_FAILED);
     return;
   }
@@ -2555,7 +2663,9 @@ async function onImportFile() {
   }
 
   let entries = [];
-  let folders = []; // 백업 파일에 적힌 폴더 목록 (빈 폴더와 순서를 되살리는 데 쓴다)
+  let folders = [];
+  let tree = [];
+  let toolbar = null;
   let kind = "html";
   const looksJson = /\.json$/i.test(file.name) || /^\s*\{/.test(text);
   if (looksJson) {
@@ -2568,32 +2678,81 @@ async function onImportFile() {
     entries = parsed.entries.filter((entry) => !entry.deletedAt);
     folders = parsed.folders;
   } else {
-    entries = parseBookmarksHtml(text).entries;
+    ({ entries, folders: tree, toolbar } = parseBookmarksHtml(text));
   }
-  const newFolders = countNewFolders(folders);
-  if (!entries.length && !newFolders) {
+  if (!entries.length && !tree.length && !countNewFolders(folders)) {
     toast("이 파일에서 즐겨찾기를 찾지 못했습니다.");
     return;
   }
 
-  const plan = planImport(ui.all, entries, {});
-  pendingImport = { kind, entries, folders };
-  clear(els.importSummary);
+  pendingImport = { kind, entries, folders, tree, toolbar, counts: null };
+  els.importPrefix.value = "";
+  els.importPrefixField.hidden = kind === "backup";
+  els.importUnwrap.checked = false;
+  els.importUnwrapField.hidden = !toolbar;
+  if (toolbar) {
+    const name = toolbar.join(" / ");
+    els.importUnwrapLabel.textContent = `'${name}' 폴더를 풀어 그 안의 폴더를 맨 위에 두기`;
+    els.importUnwrapHint.textContent = `켜면 '${name}' 폴더 없이, 그 안의 폴더와 링크가 바로 들어갑니다.`;
+  }
+  const plan = importPlan();
+  pendingImport.counts = { fresh: plan.items.length, duplicates: plan.duplicates, repeated: plan.repeated, invalid: plan.invalid };
+  renderImportSummary();
+  showImportError("");
+  els.importDialog.showModal();
+}
+
+/** 가져오기 창 안에 적는 알림 (아래쪽 알림은 이 창에 가려 보이지 않는다) */
+function showImportError(message) {
+  els.importError.hidden = !message;
+  els.importError.textContent = message;
+}
+
+/** 가져오기 창에 적어 둔 대로(넣을 폴더, 즐겨찾기 모음 풀기) 가져오면 무엇이 들어가는지. only: 'folders' 면 폴더만 본다 */
+function importPlan(only = "") {
+  const { kind, entries, tree, toolbar } = pendingImport;
+  const backup = kind === "backup";
+  const options = {
+    prefix: backup ? "" : cleanFolder(els.importPrefix.value),
+    source: backup ? "backup" : "import",
+    folders: tree,
+    unwrap: els.importUnwrap.checked ? toolbar : null,
+  };
+  if (only === "folders") return planImport([], [], options);
+  // 잠금과 상관없이 전체: 지금 화면에 보이지 않는 항목의 주소도 '이미 있는 주소'다
+  return planImport(app.items.values(), entries, options);
+}
+
+/** 가져오기 창의 숫자들. '넣을 폴더'나 '즐겨찾기 모음 풀기'를 바꾸면 폴더의 수가 달라지므로 다시 적는다. */
+function renderImportSummary() {
+  if (!app || !pendingImport) return;
+  const { kind, entries, folders, counts } = pendingImport;
   const row = (label, value, strong = false) => [
     h("dt", { class: strong ? "strong" : "", text: label }),
     h("dd", { text: `${count(value)}개` }),
   ];
+  clear(els.importSummary);
   els.importSummary.append(
     ...row("파일에서 찾은 항목", entries.length),
-    ...row("새로 넣을 항목", plan.items.length, true),
-    ...row("이미 있는 주소 (넣지 않음)", plan.duplicates),
-    ...row("웹 주소가 아닌 것 (넣지 않음)", plan.invalid),
+    ...row("새로 넣을 항목", counts.fresh, true),
+    ...row("보관함에 이미 있는 주소 (넣지 않음)", counts.duplicates),
   );
-  if (newFolders) els.importSummary.append(...row("되살릴 폴더", newFolders));
-  els.importPrefix.value = "";
-  els.importPrefixField.hidden = kind === "backup";
-  els.importConfirm.disabled = plan.items.length === 0 && newFolders === 0;
-  els.importDialog.showModal();
+  if (counts.repeated) els.importSummary.append(...row("파일 안에서 겹치는 주소 (하나만 넣음)", counts.repeated));
+  els.importSummary.append(...row("웹 주소가 아닌 것 (넣지 않음)", counts.invalid));
+
+  let newFolders;
+  if (kind === "backup") {
+    newFolders = countNewFolders(folders);
+    if (newFolders) els.importSummary.append(...row("되살릴 폴더", newFolders));
+  } else {
+    // 파일의 폴더는 빈 것까지 모두 만든다. 항목이 '넣을 폴더'에 바로 들어가면 그 폴더도 생긴다.
+    const plan = importPlan("folders");
+    const prefix = cleanFolder(els.importPrefix.value);
+    newFolders = countMissingFolders(counts.fresh && prefix ? [...plan.folders, prefix] : plan.folders);
+    els.importSummary.append(...row("새로 만들 폴더", newFolders));
+    if (plan.shortened) els.importSummary.append(...row("이름이 너무 길어 줄일 폴더", plan.shortened));
+  }
+  els.importConfirm.disabled = counts.fresh === 0 && newFolders === 0;
 }
 
 /** 백업 파일의 폴더 목록 가운데 지금은 없는 폴더의 수 */
@@ -2601,30 +2760,44 @@ function countNewFolders(folders) {
   return folders.filter((folder) => !hasFolder(folder.path)).length;
 }
 
+/** 그 폴더들과 그 윗단계 폴더들 가운데, 지금 폴더 목록에 없어 새로 생길 폴더의 수 */
+function countMissingFolders(paths) {
+  // 잠금과 상관없이 전체: 지금 화면에 보이지 않는 폴더도 이미 있는 폴더다 (새로 만들지 않는다)
+  const live = liveFolders(app.folders.values());
+  const missing = new Set();
+  for (const path of paths) for (const step of chainOf(path)) if (!live.has(step)) missing.add(step);
+  return missing.size;
+}
+
 async function onImportConfirm(event) {
   event.preventDefault();
   if (!app || !pendingImport) return;
-  const { kind, entries, folders } = pendingImport;
-  const plan = planImport(ui.all, entries, {
-    prefix: kind === "backup" ? "" : cleanFolder(els.importPrefix.value),
-    source: kind === "backup" ? "backup" : "import",
-  });
-  // 항목을 넣으면 그 폴더는 저절로 폴더 목록에 들어간다. 백업 파일이면 빈 폴더와 폴더 순서도 되살린다.
-  const restore = planRestore(folderState(), folders).folders;
-  const newFolders = countNewFolders(folders);
+  const { kind, folders } = pendingImport;
+  const plan = importPlan();
+  // 항목을 넣으면 그 폴더는 저절로 폴더 목록에 들어간다. 백업 파일이면 빈 폴더와 폴더 순서도 되살리고,
+  // 즐겨찾기 파일이면 파일에 있던 폴더를 빈 것까지 모두 만든다 (순서는 정하지 않는다. 가나다순으로 보인다).
+  const listed = kind === "backup" ? folders : plan.folders.map((path) => ({ path, sortOrder: null }));
+  // 잠금과 상관없이 전체: 지금 화면에 보이지 않는 폴더도 이미 있는 폴더다 (folderState 는 전부를 본다)
+  const restore = planRestore(folderState(), listed).folders;
+  let newFolders = kind === "backup" ? countNewFolders(folders) : 0;
   if (plan.items.length || restore.length) {
+    showImportError("");
     els.importConfirm.disabled = true;
     const written = await commitPlan({ newItems: plan.items, folders: restore });
     els.importConfirm.disabled = false;
-    if (written === null) toast(SAVE_FAILED);
+    // 기기에 적지 못했으면 하나도 들어가지 않았다 (한 묶음으로 적는다). 창을 그대로 두고 창 안에 알린다.
+    if (written === null) showImportError(SAVE_FAILED);
     if (!written) return;
+    // 즐겨찾기 파일: 항목이 들어가며 저절로 생긴 폴더까지, 실제로 새로 생긴 폴더를 센다.
+    if (kind !== "backup") newFolders = written.folders.filter((folder) => !folder.deletedAt).length;
   }
   pendingImport = null;
   els.importDialog.close();
   if (els.settingsDialog.open) els.settingsDialog.close();
+  const made = kind === "backup" ? "되살렸습니다" : "만들었습니다";
   if (!newFolders) toast(`${count(plan.items.length)}개를 가져왔습니다.`);
-  else if (!plan.items.length) toast(`폴더 ${count(newFolders)}개를 되살렸습니다.`);
-  else toast(`${count(plan.items.length)}개를 가져오고, 폴더 ${count(newFolders)}개를 되살렸습니다.`);
+  else if (!plan.items.length) toast(`폴더 ${count(newFolders)}개를 ${made}.`);
+  else toast(`${count(plan.items.length)}개를 가져오고, 폴더 ${count(newFolders)}개를 ${made}.`);
 }
 
 function download(filename, text, type) {
@@ -2688,6 +2861,7 @@ function bindEvents() {
     refresh();
   });
   els.selectButton.addEventListener("click", () => setSelecting(!ui.selecting));
+  els.trashEmpty.addEventListener("click", emptyTrash);
   els.list.addEventListener("click", onListClick);
 
   // 폴더 관리 창
@@ -2739,6 +2913,7 @@ function bindEvents() {
     setSelecting(false);
     restoreItems(ids);
   });
+  els.bulkPurge.addEventListener("click", bulkPurge);
   els.bulkDone.addEventListener("click", () => setSelecting(false));
 
   els.addButton.addEventListener("click", () => openEditor({}));
@@ -2805,6 +2980,8 @@ function bindEvents() {
   els.importButton.addEventListener("click", () => els.importFile.click());
   els.importFile.addEventListener("change", onImportFile);
   els.importForm.addEventListener("submit", onImportConfirm);
+  els.importPrefix.addEventListener("input", renderImportSummary);
+  els.importUnwrap.addEventListener("change", renderImportSummary);
   els.importDialog.addEventListener("close", () => {
     pendingImport = null;
   });
