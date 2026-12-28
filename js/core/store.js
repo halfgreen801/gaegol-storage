@@ -1,21 +1,27 @@
 // 기기 안 보관소 (IndexedDB).
-// 항목, 폴더 목록, 그리고 "서버에서 어디까지 받았는지"를 같은 보관소에 둔다. 브라우저가 보관소를
+// 항목, 폴더 목록, 폴더 잠금, 그리고 "서버에서 어디까지 받았는지"를 같은 보관소에 둔다. 브라우저가 보관소를
 // 통째로 비우더라도 모두 함께 사라져서, 다음에 처음부터 다시 받게 된다.
 //
-// 항목(items)과 폴더 줄(folders)은 서버와 맞추는 방식이 같아서 같은 코드를 쓴다 (makeCollection).
-// 이 기기에서 한 변경은 모두 applyPlan 한 곳을 지난다. 항목과 폴더 줄을 한 묶음으로 적으므로
-// 폴더 이름 바꾸기처럼 둘을 함께 고치는 일이 중간에 끊겨 반만 적히는 일이 없다.
+// 항목(items), 폴더 줄(folders), 잠금 줄(locks)은 서버와 맞추는 방식이 같아서 같은 코드를 쓴다 (makeCollection).
+// 이 기기에서 한 변경은 모두 applyPlan 한 곳을 지난다. 항목과 폴더 줄과 잠금 줄을 한 묶음으로 적으므로
+// 폴더 이름 바꾸기처럼 여럿을 함께 고치는 일이 중간에 끊겨 반만 적히는 일이 없다.
 
-import { AUTO_EDITED_AT, chainOf, createFolder, editFolder, folderFromRow, folderId, isNewerFolder } from "./folders.js";
+import { AUTO_EDITED_AT, chainOf, createFolder, editFolder, folderFromRow, folderId, isNewerFolder, isWithin } from "./folders.js";
+import { createLock, editLock, lockFromRow, lockId, parseVerifier } from "./locks.js";
 import { cleanFolder, editItem, fromRow, nextEditedAt, toIso } from "./model.js";
 
 const ITEMS = "items";
 const FOLDERS = "folders";
+const LOCKS = "locks";
 const META = "meta";
-const VERSION = 2;
+// 판 번호: 1 항목만 (앱 0.1), 2 폴더 줄을 더함, 3 잠금 줄을 더함.
+// 올릴 때는 저장소를 더하기만 한다 (있던 저장소와 그 안의 자료는 건드리지 않는다).
+const VERSION = 3;
 
 const ITEM_KIND = { name: ITEMS, fromRow, metaPrefix: "", refused: "서버가 이 항목을 받지 않았습니다" };
 const FOLDER_KIND = { name: FOLDERS, fromRow: folderFromRow, metaPrefix: "folders:", refused: "서버가 이 폴더를 받지 않았습니다" };
+// keepMissing: '전체 다시 맞추기'에서 서버에 없는 줄을 지운 것으로 치지 않고 다시 올린다 (trashMissing).
+const LOCK_KIND = { name: LOCKS, fromRow: lockFromRow, metaPrefix: "locks:", refused: "서버가 이 잠금 설정을 받지 않았습니다", keepMissing: true };
 
 export function dbNameFor(userId) {
   return `gaegol-storage:${userId}`;
@@ -45,7 +51,7 @@ export function openStore(userId, { idb = globalThis.indexedDB } = {}) {
     const open = idb.open(dbNameFor(userId), VERSION);
     open.onupgradeneeded = () => {
       const db = open.result;
-      for (const name of [ITEMS, FOLDERS]) {
+      for (const name of [ITEMS, FOLDERS, LOCKS]) {
         if (db.objectStoreNames.contains(name)) continue;
         const store = db.createObjectStore(name, { keyPath: "id" });
         store.createIndex("dirty", "dirty");
@@ -86,7 +92,7 @@ function makeStore(db, idb, userId) {
     return result;
   }
 
-  /** 서버와 맞추는 한 종류(항목 또는 폴더 줄)의 읽기와, 맞추기 절차가 쓰는 쓰기 */
+  /** 서버와 맞추는 한 종류(항목, 폴더 줄, 잠금 줄)의 읽기와, 맞추기 절차가 쓰는 쓰기 */
   function makeCollection(kind) {
     const NAME = kind.name;
     const metaKey = (key) => kind.metaPrefix + key;
@@ -119,9 +125,12 @@ function makeStore(db, idb, userId) {
        * 서버에서 받은 줄을 반영하고, 어디까지 받았는지(cursor)를 같은 묶음 안에서 올린다.
        * 이 기기에서 더 나중에 고친 것은 덮어쓰지 않는다.
        * full: '전체 다시 맞추기' 중이다. 서버의 줄을 번호와 상관없이 그대로 믿는다.
+       * only(줄): 주면, 이 조건에 맞는 줄만 반영한다 (줄은 기기 안의 모양으로 넘긴다). 차례를 건너뛰어 일부만
+       *   먼저 받는 것이므로 cursor 는 올리지 않는다. 남겨 둔 줄은 제 차례의 받기가 같은 번호부터 다시 받아
+       *   반영한다 (먼저 반영한 줄은 그때 '이미 아는 줄'로 지나간다). 폴더 잠금이 쓴다 (sync.js 의 receiveFirst).
        * 돌려주는 값: 실제로 바뀐 것들
        */
-      applyRemote(rows, { full = false } = {}) {
+      applyRemote(rows, { full = false, only = null } = {}) {
         return write([NAME, META], async (tx) => {
           const store = tx.objectStore(NAME);
           const meta = tx.objectStore(META);
@@ -129,6 +138,7 @@ function makeStore(db, idb, userId) {
           let maxRev = 0;
           for (const row of rows) {
             const remote = kind.fromRow(row);
+            if (only && !only(remote)) continue;
             if (remote.rev > maxRev) maxRev = remote.rev;
             const local = await request(store.get(remote.id));
             // 이미 더 새 번호의 줄을 알고 있다. 늦게 도착한 옛 답이므로 버린다.
@@ -145,6 +155,8 @@ function makeStore(db, idb, userId) {
             store.put(remote);
             changed.push(remote);
           }
+          // 일부만 먼저 받았을 때는 올리지 않는다: 올리면 남겨 둔 줄을 다시는 받지 못한다.
+          if (only) return changed;
           const cursor = Number(await request(meta.get(metaKey("cursor")))) || 0;
           if (maxRev > cursor) meta.put(maxRev, metaKey("cursor"));
           return changed;
@@ -246,6 +258,11 @@ function makeStore(db, idb, userId) {
       /**
        * '전체 다시 맞추기'용. 서버에 없는 것을 이 기기에서 지운 것으로 표시한다.
        * 항목은 바로 없애지 않고 휴지통으로 가므로, 잘못 옮겨졌다면 되살릴 수 있다.
+       *
+       * 잠금 줄(keepMissing)은 다르게 다룬다: 지운 것으로 치지 않고 '올릴 것'으로 돌려놓아 서버에 다시 올린다.
+       * 잠금은 사람이 풀 때만 풀린다. 서버에서 줄이 사라졌다고(서버를 예전 상태로 되돌렸거나 표를 다시 만든 경우)
+       * 이 기기의 잠금까지 조용히 풀면 안 되고, 서버가 잠근 폴더를 다시 알아야 지식창고에도 내주지 않는다.
+       * 돌려주는 값: 실제로 바뀐 것들
        */
       trashMissing(serverIds, nowIso) {
         return write([NAME], async (tx) => {
@@ -254,7 +271,7 @@ function makeStore(db, idb, userId) {
           const changed = [];
           for (const item of all) {
             if (item.dirty || item.deletedAt || serverIds.has(item.id)) continue;
-            const next = { ...item, deletedAt: nowIso };
+            const next = kind.keepMissing ? { ...item, dirty: 1, syncError: null } : { ...item, deletedAt: nowIso };
             store.put(next);
             changed.push(next);
           }
@@ -340,6 +357,87 @@ function makeStore(db, idb, userId) {
   }
 
   /**
+   * 잠금 줄에 대한 지시들을 차례로 적는다 (지시의 뜻은 아래 applyPlan 의 설명에 있다).
+   *
+   * 같은 경로의 잠금 줄이 여럿이어도(다른 방법으로 들어온 줄) 살아 있는 줄이 하나라도 있으면 그 폴더는
+   * 잠긴 것이다. 그래서 풀 때는 그 경로의 살아 있는 줄을 모두 지우고, 잠글 때는 이 앱의 줄(종류와 경로로
+   * 계산한 식별자) 하나를 살린다.
+   * 모두 사람이 지금 한 일이라 지금의 시각을 적는다. 폴더 줄의 '저절로 만든 줄'처럼 가장 오래된 시각
+   * (AUTO_EDITED_AT)을 쓰는 경우는 없다: 그 시각으로 적은 잠금은 다른 기기의 어떤 줄에도 져서 풀려 버린다.
+   *
+   * 여기서는 답을 기다려야 하는 계산(브라우저의 암호 기능)을 하지 않는다. 기기 안 보관소의 묶음은
+   * 보관소 요청이 아닌 것을 기다리는 순간 끝나 버리기 때문이다. 그래서 잠금 번호의 확인값은 다 만든 것을
+   * 받고, 식별자는 바로 답하는 계산(lockId)으로 만든다.
+   */
+  async function applyLockOps(store, ops, nowMs) {
+    const byId = new Map((await request(store.getAll())).map((row) => [row.id, row]));
+    const nowIso = new Date(nowMs).toISOString();
+    const changed = new Map();
+    const put = (row) => {
+      store.put(row);
+      byId.set(row.id, row);
+      changed.set(row.id, row);
+    };
+    const rowsOf = (kind) => [...byId.values()].filter((row) => row.kind === kind);
+    /**
+     * 이 앱의 줄(fresh 와 식별자가 같은 줄)을 살려 적는다. 그런 줄이 없으면 fresh 를 넣는다. patch 는 살린 줄에 적을 칸들.
+     * 같은 자리를 두고 견주는 줄들(rivals: 같은 경로의 잠금 줄들, 또는 잠금 번호 줄들) 어느 것보다도
+     * 나중 시각이 되게 한다. 그래야 서버와 다른 기기에서도 이 줄이 남는다.
+     */
+    const revive = (fresh, rivals, patch) => {
+      const own = byId.get(fresh.id);
+      if (!own && !rivals.length) {
+        put(fresh);
+        return;
+      }
+      const base = own ? { ...own, kind: fresh.kind, path: fresh.path } : fresh;
+      for (const row of rivals) if (row.editedAt > base.editedAt) base.editedAt = row.editedAt;
+      put(editLock(base, patch, nowMs).item);
+    };
+
+    const lock = (path) => {
+      // 앱의 모양이 아닌 경로에는 줄을 만들지 않는다 (서버가 받지 않고, 그런 폴더는 화면에서도 잠글 수 없다).
+      if (!path || path !== cleanFolder(path)) return;
+      const same = rowsOf("folder").filter((row) => row.path === path);
+      if (same.some((row) => !row.deletedAt)) return;
+      const fresh = createLock({ id: lockId(userId, "folder", path), kind: "folder", path }, nowMs);
+      revive(fresh, same, { secret: "", deletedAt: null });
+    };
+    /** 살아 있는 폴더 잠금 줄 가운데 경로가 조건에 맞는 것을 모두 지운 줄로 바꾼다. 돌려주는 값: 그 경로들 */
+    const unlock = (matches) => {
+      const paths = new Set();
+      for (const row of rowsOf("folder")) {
+        if (row.deletedAt || typeof row.path !== "string" || !matches(row.path)) continue;
+        paths.add(row.path);
+        put(editLock(row, { deletedAt: nowIso }, nowMs).item);
+      }
+      return [...paths];
+    };
+
+    const isPath = (value) => typeof value === "string" && value !== "";
+    for (const op of ops) {
+      if (op.op === "lock") {
+        if (isPath(op.path)) lock(op.path);
+      } else if (op.op === "unlock") {
+        if (isPath(op.path)) unlock((path) => path === op.path);
+      } else if (op.op === "drop") {
+        if (isPath(op.path)) unlock((path) => isWithin(path, op.path));
+      } else if (op.op === "follow") {
+        const { from, to } = op;
+        if (!isPath(from) || !isPath(to) || from === to) continue;
+        // 옛 경로의 잠금을 모두 푼 다음에 새 경로를 잠근다. 하나씩 번갈아 하면, 새 경로가 아직 풀지 않은
+        // 옛 경로와 같은 글자일 때 "이미 잠겨 있다"며 건너뛴 뒤 그 줄이 풀려, 잠금이 사라질 수 있다.
+        for (const path of unlock((old) => isWithin(old, from))) lock(to + path.slice(from.length));
+      } else if (op.op === "pin") {
+        if (!parseVerifier(op.secret)) continue;
+        const fresh = createLock({ id: lockId(userId, "pin", ""), kind: "pin", secret: op.secret }, nowMs);
+        revive(fresh, rowsOf("pin"), { secret: op.secret, deletedAt: null });
+      }
+    }
+    return [...changed.values()];
+  }
+
+  /**
    * 이 기기에서 한 변경 한 묶음을 적는다 (전부 되거나 전부 안 되거나).
    *
    * plan.newItems: 새로 만든 항목들. 이미 '올릴 것' 표시가 된 상태로 받는다.
@@ -358,14 +456,24 @@ function makeStore(db, idb, userId) {
    *   'order' 있게 하고 순서를 정한다 (sortOrder 가 null 이면 가나다순)
    *   adopt 와 auto 로 '줄이 한 번도 없던 경로'에 만드는 줄은 가장 오래된 수정 시각으로 적는다.
    *   다른 기기에서 사람이 한 결정이 언제 도착하든 그쪽이 남게 하기 위해서다 (folders.js 의 AUTO_EDITED_AT).
+   * plan.locks: [{ op, path, from, to, secret }] 잠금 줄에 대한 지시 (js/core/locks.js). 폴더 줄 다음에, 적힌 순서대로 한다.
+   *   'lock'   그 경로의 폴더를 잠근다 (이미 잠겨 있으면 그대로 둔다. 앱의 모양이 아닌 경로는 건너뛴다)
+   *   'unlock' 바로 그 경로의 잠금을 푼다 (그 경로의 살아 있는 잠금 줄을 모두 지운 줄로 바꾼다)
+   *   'follow' 폴더가 from 에서 to 로 옮겨졌다. from 과 그 아래에 걸린 잠금을 풀고, 옮겨 간 경로를 잠근다
+   *            (옮겨 간 경로가 앱의 모양이 아니면 풀기만 한다)
+   *   'drop'   그 경로와 그 아래에 걸린 잠금을 모두 푼다 (폴더를 지우며 안의 항목을 다른 곳으로 옮길 때.
+   *            그 폴더의 항목이 휴지통에 남아 있으면 넣지 않는다: folders.js 의 planDelete)
+   *   'pin'    잠금 번호의 확인값을 적는다. secret 은 다 만든 확인값이고(makeVerifier), 읽을 수 없는 값이면 건너뛴다
+   *   적는 순간에 보관소에 들어 있는 잠금 줄을 기준으로 한다. 계획을 세운 뒤 다른 기기의 잠금이 도착했더라도
+   *   폴더와 함께 따라 옮겨진다.
    *
    * 항목을 어떤 폴더에 새로 넣으면(새 항목, 폴더를 바꾼 항목, 되살린 항목) 그 폴더와 윗단계
    * 폴더들이 폴더 목록에 있게 한다. 폴더는 직접 지우기 전까지 남는다는 규칙을 한 곳에서 지킨다.
    *
-   * 돌려주는 값: { items: 실제로 바뀐 항목들, folders: 실제로 바뀐 폴더 줄들 }
+   * 돌려주는 값: { items: 실제로 바뀐 항목들, folders: 실제로 바뀐 폴더 줄들, locks: 실제로 바뀐 잠금 줄들 }
    */
   function applyPlan(plan, nowMs = Date.now()) {
-    return write([ITEMS, FOLDERS], async (tx) => {
+    return write([ITEMS, FOLDERS, LOCKS], async (tx) => {
       const items = tx.objectStore(ITEMS);
       const changed = [];
       const placed = new Set();
@@ -398,7 +506,9 @@ function makeStore(db, idb, userId) {
       const ops = [...(plan.folders || [])];
       for (const folder of placed) for (const path of chainOf(folder)) ops.push({ op: "ensure", path, auto: true });
       const folders = ops.length ? await applyFolderOps(tx.objectStore(FOLDERS), ops, nowMs) : [];
-      return { items: changed, folders };
+      const lockOps = plan.locks || [];
+      const locks = lockOps.length ? await applyLockOps(tx.objectStore(LOCKS), lockOps, nowMs) : [];
+      return { items: changed, folders, locks };
     });
   }
 
@@ -413,6 +523,9 @@ function makeStore(db, idb, userId) {
 
     /** 폴더 줄 (서버와 맞추는 두 번째 종류). 항목과 같은 읽기·맞추기 기능을 갖는다. */
     folders: makeCollection(FOLDER_KIND),
+
+    /** 잠금 줄 (서버와 맞추는 세 번째 종류: 잠근 폴더들과 잠금 번호의 확인값). 규칙은 js/core/locks.js */
+    locks: makeCollection(LOCK_KIND),
 
     applyPlan,
 

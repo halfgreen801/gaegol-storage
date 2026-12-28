@@ -9,6 +9,7 @@ import { asRole } from "./db.js";
 
 export const TABLE = "storage_items";
 export const FOLDER_TABLE = "storage_folders";
+export const LOCK_TABLE = "storage_locks";
 
 /** 앱이 쓰는 표들: 칸 이름과, 올릴 때 "같은 줄"을 가리는 칸들 (그 표의 기본 키와 같아야 한다) */
 const TABLES = {
@@ -21,6 +22,10 @@ const TABLES = {
   },
   [FOLDER_TABLE]: {
     columns: new Set(["id", "user_id", "path", "sort_order", "created_at", "edited_at", "deleted_at", "updated_at", "rev"]),
+    conflict: ["user_id", "id"],
+  },
+  [LOCK_TABLE]: {
+    columns: new Set(["id", "user_id", "kind", "path", "secret", "created_at", "edited_at", "deleted_at", "updated_at", "rev"]),
     conflict: ["user_id", "id"],
   },
 };

@@ -10,9 +10,12 @@
 // - 화면에 보이는 폴더 = 살아 있는 폴더 줄 + 항목이 들어 있는 경로 (와 그 위 단계들).
 //
 // 이 파일의 '계획(plan)'은 기기 안 보관소에 한 번에 적을 변경 묶음이다 (js/core/store.js 의 applyPlan).
-//   { items: [{ id, patch, evenDeleted }], newItems: [항목], folders: [{ op, path, sortOrder, mark }] }
-//   op: 'ensure'(없으면 만든다) | 'adopt'(한 번도 만든 적 없을 때만 만든다) | 'remove'(지운다) |
+//   { items: [{ id, patch, evenDeleted }], newItems: [항목], folders: [{ op, path, sortOrder, mark }], locks: [{ op, ... }] }
+//   folders 의 op: 'ensure'(없으면 만든다) | 'adopt'(한 번도 만든 적 없을 때만 만든다) | 'remove'(지운다) |
 //       'order'(만들고 순서를 정한다)
+//   locks 는 폴더 잠금(js/core/locks.js)에 대한 지시다. 여기서는 폴더가 옮겨지거나 없어질 때 잠금을 함께
+//   옮기거나 푸는 것만 넣는다: { op: 'follow', from, to } | { op: 'drop', path }.
+//   잠금은 경로에 걸려 있어서, 폴더의 경로를 바꾸는 묶음 안에서 함께 옮기지 않으면 잠근 폴더가 조용히 풀린다.
 
 import { cleanFolder, isInTrash, LIMITS, nextEditedAt, toIso } from "./model.js";
 
@@ -332,7 +335,7 @@ function findNode(nodes, path) {
 
 // ------------------------------------------------------------ 계획 만들기
 
-const emptyPlan = () => ({ items: [], newItems: [], folders: [] });
+const emptyPlan = () => ({ items: [], newItems: [], folders: [], locks: [] });
 
 /**
  * 계획을 세울 때 보는 지금의 모습. state.items 와 state.folders 는 한 번만 읽는다
@@ -406,6 +409,9 @@ function planRelocate({ items, folders, tree }, from, to, nowMs) {
       patch: (now) => (now.folder && isWithin(now.folder, from) ? { folder: to + now.folder.slice(from.length) } : null),
     });
   }
+  // 이 폴더나 그 아래 폴더에 걸린 잠금이 새 경로로 따라간다. 어떤 잠금이 있는지는 여기서 알 필요가 없다:
+  // 적는 순간에 보관소에 들어 있는 잠금 줄을 보고 옮긴다 (store.js 의 applyPlan).
+  plan.locks.push({ op: "follow", from, to });
   return { ok: true, path: to, plan, unchanged: false, moved: touched.filter((item) => !item.deletedAt).length };
 }
 
@@ -436,8 +442,13 @@ export function planMove(state, { path, parent = "" }, nowMs = Date.now()) {
 /**
  * 폴더(와 그 아래 폴더 전부)를 지운다.
  * mode 'move': 안의 항목을 target 폴더로 옮긴다 (빈 글자면 폴더 없음). 아래 폴더의 항목도 모두 target 에 모인다.
+ *   이미 휴지통에 있던 항목은 옮기지 않는다. 있던 폴더의 경로를 그대로 지닌다.
  * mode 'trash': 안의 항목을 휴지통으로 보낸다. 항목은 폴더 경로를 그대로 지니므로, 되살리면 폴더도 다시 생긴다.
- * 결과: { ok: true, plan, items(영향받는 항목 수), folders(함께 지워지는 아래 폴더 수) } 또는 { ok: false, reason }
+ * 결과: { ok: true, plan, items(영향받는 항목 수), folders(함께 지워지는 아래 폴더 수), unlocks } 또는 { ok: false, reason }
+ *   unlocks: 이 폴더와 그 아래에 걸린 폴더 잠금을 함께 푸는가 (참일 때만 계획에 잠금을 푸는 지시가 들어 있다).
+ *     'move' 이고, 이 폴더나 그 아래에 있던 항목이 지금 휴지통에 하나도 없을 때만 참이다. 거짓이면 잠금은 그대로 남는다.
+ *     그래서 state.items 에는 지운 항목도 빠짐없이 들어 있어야 한다 (화면에 보이는 것만 넘기면 휴지통의 항목을 보지 못한다).
+ *     잠금이 실제로 걸려 있는지는 여기서 알지 못한다 (걸린 잠금이 없으면 참이어도 풀리는 것이 없다).
  *   reason: 'missing' | 'no-target' | 'into-itself'
  */
 export function planDelete(state, { path, mode = "move", target = "" }, nowMs = Date.now()) {
@@ -459,7 +470,8 @@ export function planDelete(state, { path, mode = "move", target = "" }, nowMs = 
   if (!trash && target) plan.folders.push({ op: "ensure", path: target, auto: true });
 
   const deletedAt = new Date(nowMs).toISOString();
-  const affected = items.filter((item) => !item.deletedAt && item.folder && isWithin(item.folder, path));
+  const inside = items.filter((item) => item.folder && isWithin(item.folder, path));
+  const affected = inside.filter((item) => !item.deletedAt);
   for (const item of affected) {
     plan.items.push({
       id: item.id,
@@ -469,7 +481,15 @@ export function planDelete(state, { path, mode = "move", target = "" }, nowMs = 
       },
     });
   }
-  return { ok: true, plan, items: affected.length, folders: shown.length - 1 };
+  // 이 폴더와 그 아래에 걸린 잠금은, 가릴 것이 하나도 남지 않을 때만 푼다: 항목을 다른 곳으로 옮기고,
+  // 이 폴더나 그 아래에 있던 항목이 휴지통에도 없을 때다 (잠글 폴더가 없어지고 항목도 모두 떠났다).
+  // 휴지통의 항목은 있던 폴더의 경로를 그대로 지닌다. 지금 휴지통으로 보내는 것도, 전부터 휴지통에 있던 것도
+  // 그렇다. 잠금이 남아 있어야 그 항목이 휴지통에서도 가려지고, 되살렸을 때 다시 생기는 폴더도 잠긴 채로 돌아온다.
+  // 사람은 살아 있는 항목을 어디로 보낼지만 정했다. 휴지통에 있던 것까지 드러내라고 한 적은 없다.
+  // 휴지통에 보이는 기간이 지난 항목은 어디에도 보이지 않으므로 따지지 않는다.
+  const unlocks = !trash && !inside.some((item) => isInTrash(item, nowMs));
+  if (unlocks) plan.locks.push({ op: "drop", path });
+  return { ok: true, plan, items: affected.length, folders: shown.length - 1, unlocks };
 }
 
 /**

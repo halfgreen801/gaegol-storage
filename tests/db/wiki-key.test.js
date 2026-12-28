@@ -460,6 +460,74 @@ test("보호를 건너뛰지 못하는 자격으로 SQL 을 실행해도, 열쇠
   });
 });
 
+test("보호를 건너뛰지 못하는 자격으로 SQL 을 실행해도, 잠근 폴더의 읽을거리는 내주지 않는다", async () => {
+  await withPlainOwner({ member: true }, async ({ pool, role, status, verdict, applyAgain }) => {
+    assert.equal(status, "준비 완료");
+    assert.equal(verdict, "ok");
+    /** 앱이 잠금 줄을 올릴 때와 같은 요청 */
+    const pushLocks = async (userId, rows) => {
+      const result = await handleRest(pool, {
+        method: "POST",
+        path: "/storage_locks",
+        params: new URLSearchParams({ on_conflict: "user_id,id", select: "id,rev,edited_at,updated_at" }),
+        prefer: "resolution=merge-duplicates,return=representation",
+        body: rows.map((row) => ({ ...row, user_id: userId })),
+        claims: claimsOf(userId),
+      });
+      assert.equal(result.status, 201, JSON.stringify(result.body));
+    };
+    const lock = (path) => ({ id: newId(), kind: "folder", path, secret: "", created_at: iso(T0), edited_at: iso(T0), deleted_at: null });
+    const blind = async (rule) => {
+      await pool.query("drop policy storage_locks_wiki_read on public.storage_locks");
+      await pool.query(`create policy storage_locks_wiki_read on public.storage_locks for select to ${role} using (${rule})`);
+    };
+
+    // 잠금 표의 읽기 규칙도 이 자격에만 열려 있다
+    const policy = await pool.query("select roles::text[] as roles, cmd from pg_policies where policyname = 'storage_locks_wiki_read'");
+    assert.deepEqual(policy.rows, [{ roles: [role], cmd: "SELECT" }]);
+
+    // 함수가 잠금 줄을 보지 못하는 상태 (읽기 규칙이 막혀 있을 때). 오류 없이 잠근 폴더의 것까지 내주게 되므로,
+    // 잠금이 아직 하나도 없는 처음 실행에서도 스스로 하는 확인이 알아채야 한다.
+    await blind("false");
+    const early = await applyAgain();
+    assert.equal(early.verdict, "fail: 잠근 폴더의 읽을거리가 읽힘");
+    assert.equal(early.status, "확인 필요: 이 화면을 Claude에게 보여 주세요 (지식창고 읽기 확인 — fail: 잠근 폴더의 읽을거리가 읽힘)");
+    await blind("true");
+    assert.deepEqual(await applyAgain(), { status: "준비 완료", verdict: "ok" });
+
+    await push(pool, ALICE, [
+      item({ title: "잠근 폴더의 글", folder: "개인", url: "https://example.com/l1" }),
+      item({ title: "잠근 폴더 아래의 글", folder: "개인/사진", url: "https://example.com/l2" }),
+      item({ title: "열린 글", folder: "공개", url: "https://example.com/l3" }),
+    ]);
+    await push(pool, BOB, [item({ title: "밥의 글", folder: "개인" })]);
+    await pushLocks(ALICE, [lock("개인")]);
+    const key = await makeKey(pool, ALICE);
+    const bobKey = await makeKey(pool, BOB);
+    assert.deepEqual((await queue(pool, key)).data.map((row) => row.title), ["열린 글"]);
+    assert.deepEqual((await queue(pool, bobKey)).data.map((row) => row.title), ["밥의 글"], "남의 잠금은 내 것을 가리지 않는다");
+
+    // 잠근 폴더에 읽을거리가 있는 상태에서 다시 실행: 그것을 빼고 센 수와 견준다
+    const again = await applyAgain();
+    assert.deepEqual(again, { status: "준비 완료", verdict: "ok" });
+    assert.deepEqual((await queue(pool, key)).data.map((row) => row.title), ["열린 글"], "다시 실행해도 잠금은 그대로");
+    const left = await pool.query("select (select count(*)::int from public.storage_locks) as locks, (select count(*)::int from public.storage_items) as items");
+    assert.deepEqual(left.rows[0], { locks: 1, items: 4 }, "확인하느라 넣은 잠금과 읽을거리가 남지 않는다");
+
+    // 앱 사용자는 여전히 남의 잠금을 보지 못한다
+    const seenByBob = await asUser(pool, BOB, (c) => c.query("select count(*)::int as n from public.storage_locks"));
+    assert.equal(seenByBob.rows[0].n, 0);
+    await assert.rejects(asAnon(pool, (c) => c.query("select * from public.storage_locks")), { code: "42501" });
+
+    // 읽기 규칙이 막히면 잠근 폴더의 글이 새고, 스스로 하는 확인이 그것을 알아챈다
+    await blind("false");
+    assert.deepEqual((await queue(pool, key)).data.map((row) => row.title), ["잠근 폴더의 글", "잠근 폴더 아래의 글", "열린 글"]);
+    const leaking = await applyAgain();
+    assert.equal(leaking.verdict, "fail: 잠근 폴더의 읽을거리가 읽힘");
+    assert.match(leaking.status, /^확인 필요: /);
+  });
+});
+
 test("자격을 바꿔 볼 수 없는 서버에서는 스스로 하는 확인을 건너뛰고, 준비 완료로 답한다", async () => {
   await withPlainOwner({ member: false }, async ({ pool, status, verdict }) => {
     assert.equal(verdict, "skipped: 자격을 바꿀 수 없음");

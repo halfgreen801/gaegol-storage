@@ -42,7 +42,7 @@ async function pullAll(ctx, from) {
     if (!(last > cursor)) {
       throw new RemoteError("server", "서버가 보낸 순서 번호가 올바르지 않습니다");
     }
-    ctx.note(await store.applyRemote(rows, { full: ctx.full }));
+    ctx.note(await store.applyRemote(rows, { full: ctx.full, only: ctx.only }));
     stats.pulled += rows.length;
     if (ctx.seen) {
       for (const row of rows) ctx.seen.add(row.id);
@@ -115,6 +115,8 @@ async function settleRejected(ctx) {
  *   (항목이 아닌 것을 맞출 때는 store 와 remote 도 그것의 것을 넘긴다.)
  * afterPull(): 서버의 지금 내용을 다 받은 뒤, 올리기 전에 한 번 부른다. 서버의 내용을 알아야만
  *   할 수 있는 기기 쪽 정리를 여기서 하고, 그때 바뀐 것들을 돌려준다. 방금 적은 것은 이어서 올라간다.
+ * beforePush(): 올릴 것이 있을 때, 올리기 직전에 한 번 부른다. 이 줄들보다 먼저 서버에 올라가야 하는 것을
+ *   여기서 올린다 (폴더 잠금. 아래 sendFirst). 실패하면 이 줄들도 올리지 않고 그 오류로 끝난다.
  * 결과: { pulled, pushed, superseded, failed, trashed, changed: 바뀐 항목들 }
  */
 export async function syncOnce({
@@ -126,6 +128,7 @@ export async function syncOnce({
   nowMs = Date.now(),
   onChanged = null,
   afterPull = null,
+  beforePush = null,
 }) {
   const stats = { pulled: 0, pushed: 0, superseded: 0, failed: 0, trashed: 0, changed: [] };
   const ctx = {
@@ -158,6 +161,9 @@ export async function syncOnce({
   if (afterPull) ctx.note((await afterPull()) || []);
 
   const dirty = await store.getDirty({ includeFailed });
+  // 올릴 것을 읽은 '다음에' 부른다. 항목과 잠금은 기기에 한 묶음으로 적히므로(store.js 의 applyPlan), 방금 읽은
+  // 항목들에 딸린 잠금은 지금 보관소에 반드시 들어 있다. 순서를 바꾸면 그 사이에 적힌 변경의 잠금이 빠진다.
+  if (beforePush && dirty.length) await beforePush();
   for (let i = 0; i < dirty.length; i += PUSH_BATCH) {
     await pushRows(ctx, dirty.slice(i, i + PUSH_BATCH));
   }
@@ -168,5 +174,66 @@ export async function syncOnce({
   if (ctx.rejected.length) await settleRejected(ctx);
 
   await store.setMeta("lastSyncAt", new Date(nowMs).toISOString());
+  return stats;
+}
+
+// ------------------------------------------------------------ 항목보다 먼저 오가야 하는 줄 (폴더 잠금이 쓴다)
+//
+// codec.goesFirst(줄) 이 참인 줄은 제 차례(항목 다음)를 기다리지 않고 항목보다 먼저 주고받는다:
+// 항목을 받기 전에 먼저 받고(receiveFirst), 항목을 올리기 직전에 먼저 올린다(sendFirst).
+// 어떤 줄이 왜 그런지는 js/core/locks.js 의 LOCK_CODEC 에, 언제 부르는지는 js/sync-controller.js 에 있다.
+// 둘 다 제 차례의 맞추기(syncOnce)를 대신하지 않는다. 나머지 줄과 뒷정리는 그때 평소대로 된다.
+// codec 에 goesFirst 가 없으면 둘 다 아무것도 하지 않는다.
+
+/**
+ * 받을 것 가운데 '먼저 와야 하는 줄'만 지금 받아 적는다. 올리지는 않는다.
+ * 마지막으로 받은 번호 뒤의 줄을 평소처럼 서버에서 받되, 조건에 맞는 줄만 반영하고 나머지는 남겨 둔다.
+ * "어디까지 받았는지"는 건드리지 않는다. 그래서 제 차례의 받기가 같은 번호부터 다시 받아 남겨 둔 줄을 반영하고,
+ * 여기서 먼저 반영한 줄은 그때 '이미 아는 줄'로 지나간다 (두 번 적히지도, 빠지지도 않는다).
+ * '전체 다시 맞추기'의 일(처음부터 다시 받기, 서버에 없는 줄 정리)도 하지 않는다. 그것도 제 차례에 한다.
+ * onChanged: syncOnce 와 같다.
+ * 결과: { pulled: 서버가 보낸 줄 수 (남겨 둔 줄도 센다) }
+ */
+export async function receiveFirst({ store, remote, codec, onChanged = null }) {
+  const stats = { pulled: 0 };
+  if (!codec.goesFirst) return stats;
+  const ctx = {
+    store,
+    remote,
+    stats,
+    full: false,
+    only: codec.goesFirst,
+    note(rows) {
+      if (rows.length && onChanged) onChanged(rows);
+    },
+  };
+  await pullAll(ctx, Number(await store.getMeta("cursor")) || 0);
+  return stats;
+}
+
+/**
+ * 올릴 것 가운데 '먼저 올라가야 하는 줄'만 지금 올린다. 받지는 않는다.
+ * 서버가 더 나중 수정을 이미 갖고 있어 받지 않은 줄은 '올릴 것'으로 남았다가, 제 차례의 맞추기에서
+ * 평소대로 정리된다. 나머지 줄도 그때 올라간다.
+ * includeFailed, onChanged: syncOnce 와 같다.
+ * 결과: { pushed, superseded, failed }
+ */
+export async function sendFirst({ store, remote, codec, includeFailed = false, onChanged = null }) {
+  const stats = { pushed: 0, superseded: 0, failed: 0 };
+  if (!codec.goesFirst) return stats;
+  const first = (await store.getDirty({ includeFailed })).filter((row) => codec.goesFirst(row));
+  const ctx = {
+    store,
+    remote,
+    codec,
+    stats,
+    rejected: [],
+    note(rows) {
+      if (rows.length && onChanged) onChanged(rows);
+    },
+  };
+  for (let i = 0; i < first.length; i += PUSH_BATCH) {
+    await pushRows(ctx, first.slice(i, i + PUSH_BATCH));
+  }
   return stats;
 }

@@ -4,7 +4,7 @@
 //           이 기기에서 무언가 바꾼 직후, 그리고 화면이 켜져 있는 동안 2분마다.
 // 실패하면 간격을 늘려 가며 다시 시도한다.
 
-import { RemoteError, syncOnce } from "./core/sync.js";
+import { receiveFirst, RemoteError, sendFirst, syncOnce } from "./core/sync.js";
 
 export const RETRY_STEPS = [5000, 15000, 30000, 60000, 120000, 300000];
 export const SLOW_RETRY = 60000;
@@ -55,13 +55,16 @@ function settleWithin(work, ms) {
  *   lastSyncAt: 마지막으로 맞춘 때 (ISO 글자) 또는 null
  *   waiting / failed: 아직 올리지 못한 항목 수 / 서버가 거절한 항목 수
  *   message / code: 문제가 있을 때의 설명
- *   missing: 서버에 표가 아직 없어 맞추지 못한 '함께 맞출 것'의 이름들 (예: ['folders'])
+ *   missing: 서버에 표가 아직 없어 맞추지 못한 '함께 맞출 것'의 이름들 (예: ['folders'], ['locks'])
  *
- * also: 항목 다음에 함께 맞출 것들 (폴더 목록). [{ name, store, remote, codec, afterPull, onChanged }]
+ * also: 항목 다음에 함께 맞출 것들 (폴더 목록, 폴더 잠금). [{ name, store, remote, codec, afterPull, onChanged }]
  *   store·remote·codec 은 그것의 보관소·창구·규칙이고, onChanged(줄들) 은 기기 안에 적힐 때마다 불린다.
  *   afterPull 은 sync.js 의 syncOnce 에 그대로 넘긴다.
  *   서버에 그 표가 아직 없으면(옛 SQL 만 실행한 상태) 그것만 건너뛴다. 항목은 평소대로 맞춰지고,
  *   그것의 변경은 기기에 남아 있다가 표가 생기면 올라간다. 그동안 그것의 '올리지 못한 수'는 세지 않는다.
+ *   codec 에 goesFirst 가 있으면(폴더 잠금) 그 조건에 맞는 줄은 차례를 기다리지 않고 항목보다 먼저 주고받는다:
+ *   항목을 받기 전에 먼저 받고, 항목을 올리기 직전에 먼저 올린다. 잠근 폴더를 알기 전에 그 폴더의 항목이
+ *   이 기기에 나타나거나 서버에 올라가지 않게 하려는 것이다. 나머지 줄(푼 잠금)은 제 차례에 오간다.
  *
  * request() 가 돌려주는 결과
  *   { outcome: 'done', stats }          맞췄다
@@ -157,6 +160,63 @@ export function createSyncController({
   }
 
   /**
+   * 항목을 받기 전에 불린다: 함께 맞출 것들 가운데 항목보다 먼저 와야 하는 줄을 받는다
+   * (폴더 잠금의 '더 잠그는' 변경. 까닭은 js/core/locks.js 의 LOCK_CODEC 에 있다).
+   * 받아 적은 줄은 그것의 onChanged 로 바로 알린다. 화면이 항목보다 먼저 잠금을 알게 된다.
+   *
+   * 서버에 그 표가 없으면 그냥 지나간다: 받을 잠금이 없고, 표가 없다는 것은 뒤에서 그것을 맞출 때(syncExtra)
+   * 알린다. 표가 없다고 이미 알려진 것은 묻지도 않는다. 표 없는 서버에 맞출 때마다 실패하는 요청이 하나만
+   * 가게 하려는 것이다 (표가 생겼는지는 syncExtra 가 매번 확인한다).
+   * 그 밖의 문제는 그대로 넘겨 이번 맞추기를 멈춘다 (항목을 맞추다 실패한 것과 똑같이 다뤄진다).
+   * 잠금을 받지 못한 채 항목부터 받으면, 다른 기기에서 잠근 폴더의 내용이 이 기기에 잠기지 않은 채 나타난다.
+   *
+   * 돌려주는 값: 이번에 물어보니 서버에 표가 없던 것들 (이번 맞추기의 먼저 올리기도 건너뛴다)
+   */
+  async function receiveExtrasFirst() {
+    const absent = new Set();
+    for (const extra of extras) {
+      if (stopped) break;
+      if (!extra.codec?.goesFirst || extra.missing) continue;
+      try {
+        await receiveFirst({
+          store: extra.store,
+          remote: extra.remote,
+          codec: extra.codec,
+          onChanged: (rows) => notifyExtra(extra, rows),
+        });
+      } catch (error) {
+        if (!(error instanceof RemoteError) || error.kind !== "setup") throw error;
+        absent.add(extra);
+      }
+    }
+    return absent;
+  }
+
+  /**
+   * 항목을 올리기 직전에 불린다: 함께 맞출 것들 가운데 항목보다 먼저 올라가야 하는 줄을 올린다.
+   * 서버에 그 표가 없으면 그냥 지나간다: 잠금을 모르는 서버는 어차피 가려 주지 못하고, 표가 없다는 것은
+   * 뒤에서 그것을 맞출 때(syncExtra) 알린다. 표가 없다고 알려진 것(absent: 방금 먼저 받다가 알게 된 것)은
+   * 보내 보지도 않는다. 그 밖의 문제는 그대로 넘겨 이번 맞추기를 멈춘다.
+   * 잠근 것을 서버에 알리지 못한 채로 그 폴더의 항목만 올라가면 안 되기 때문이다 (다음 시도에 함께 올라간다).
+   */
+  async function sendExtrasFirst(options, absent) {
+    for (const extra of extras) {
+      if (!extra.codec?.goesFirst || extra.missing || absent.has(extra)) continue;
+      try {
+        await sendFirst({
+          store: extra.store,
+          remote: extra.remote,
+          codec: extra.codec,
+          includeFailed: Boolean(options.includeFailed),
+          onChanged: (rows) => notifyExtra(extra, rows),
+        });
+      } catch (error) {
+        if (!(error instanceof RemoteError) || error.kind !== "setup") throw error;
+      }
+    }
+  }
+
+  /**
    * 맞추는 도중 기기 안 보관소에 무언가 적힐 때마다 불린다. 맞추기가 끝까지 가지 못해도
    * 그때까지 받은 것은 화면에 나타나야 한다 (다음 맞추기는 그 줄들을 다시 알려 주지 않는다).
    */
@@ -228,7 +288,11 @@ export function createSyncController({
 
     let stats;
     try {
-      stats = await syncOnce({ store, remote, ...options, onChanged: notifyChanged });
+      // 순서: 잠금 먼저 받기 → 항목(받기 → 잠금 먼저 올리기 → 올리기) → 함께 맞출 것들을 차례로.
+      // '전체 다시 맞추기'여도 먼저 받기는 평소처럼 새 줄만 받는다. 처음부터 다시 받는 일은 제 차례에 한다.
+      const absent = await receiveExtrasFirst();
+      if (stopped) return null;
+      stats = await syncOnce({ store, remote, ...options, onChanged: notifyChanged, beforePush: () => sendExtrasFirst(options, absent) });
       for (const extra of extras) {
         if (stopped) return null;
         await syncExtra(extra, options);

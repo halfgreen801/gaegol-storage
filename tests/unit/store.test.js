@@ -3,6 +3,8 @@ import test from "node:test";
 
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 
+import { createFolder, folderId } from "../../js/core/folders.js";
+import { lockId } from "../../js/core/locks.js";
 import { createItem, editItem, toRow } from "../../js/core/model.js";
 import { dbNameFor, openStore } from "../../js/core/store.js";
 
@@ -329,4 +331,133 @@ test("옛 판(0.1)이 만든 보관소를 열면 내용이 그대로 남고, 폴
   assert.equal((await again.all()).length, 2);
   assert.deepEqual((await again.folders.all()).map((row) => row.path), ["여행"]);
   again.close();
+});
+
+/** 기기 안 보관소를 직접 열어 판 번호와 저장소 이름들을 본다 */
+function shapeOf(idb, name) {
+  return new Promise((resolve, reject) => {
+    const open = idb.open(name);
+    open.onsuccess = () => {
+      const db = open.result;
+      const shape = { version: db.version, stores: [...db.objectStoreNames].sort() };
+      db.close();
+      resolve(shape);
+    };
+    open.onerror = () => reject(open.error);
+  });
+}
+
+test("폴더 잠금이 생기기 전 판이 만든 보관소를 열면 내용이 그대로 남고, 잠금을 바로 쓸 수 있다", async () => {
+  const idb = new IDBFactory();
+  // 바로 앞 판(2)이 만들던 모양: 항목·폴더 저장소(올릴 것 찾아보기 포함)와 기록 저장소. 잠금 저장소는 없다.
+  const old = await new Promise((resolve, reject) => {
+    const open = idb.open(dbNameFor("user-1"), 2);
+    open.onupgradeneeded = () => {
+      for (const name of ["items", "folders"]) open.result.createObjectStore(name, { keyPath: "id" }).createIndex("dirty", "dirty");
+      open.result.createObjectStore("meta");
+    };
+    open.onsuccess = () => resolve(open.result);
+    open.onerror = () => reject(open.error);
+  });
+  const waiting = createItem({ url: "https://example.com/a", title: "아직 올리지 못한 글", folder: "개발/웹" }, T0).item;
+  const synced = { ...createItem({ url: "https://example.com/b", title: "이미 올린 글", folder: "자연" }, T0).item, dirty: 0, rev: 7, updatedAt: iso(T0) };
+  const folderWaiting = createFolder({ id: folderId("user-1", "개발/웹"), path: "개발/웹", sortOrder: 3 }, T0);
+  const folderSynced = { ...createFolder({ id: folderId("user-1", "자연"), path: "자연" }, T0), dirty: 0, rev: 9, updatedAt: iso(T0) };
+  await new Promise((resolve, reject) => {
+    const tx = old.transaction(["items", "folders", "meta"], "readwrite");
+    tx.objectStore("items").put(waiting);
+    tx.objectStore("items").put(synced);
+    tx.objectStore("folders").put(folderWaiting);
+    tx.objectStore("folders").put(folderSynced);
+    tx.objectStore("meta").put(7, "cursor");
+    tx.objectStore("meta").put(iso(T0), "lastSyncAt");
+    tx.objectStore("meta").put(9, "folders:cursor");
+    tx.objectStore("meta").put(true, "folders:ready");
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  old.close();
+  assert.deepEqual(await shapeOf(idb, dbNameFor("user-1")), { version: 2, stores: ["folders", "items", "meta"] });
+
+  const store = await openStore("user-1", { idb });
+  const byId = (a, b) => (a.id < b.id ? -1 : 1);
+  assert.deepEqual((await store.all()).sort(byId), [waiting, synced].sort(byId), "항목이 하나도 빠지거나 바뀌지 않는다");
+  assert.deepEqual((await store.folders.all()).sort(byId), [folderWaiting, folderSynced].sort(byId), "폴더 줄도 그대로다");
+  assert.deepEqual((await store.getDirty()).map((item) => item.id), [waiting.id], "아직 올리지 못한 변경이 남아 있다");
+  assert.deepEqual((await store.folders.getDirty()).map((row) => row.path), ["개발/웹"]);
+  assert.equal(await store.getMeta("cursor"), 7, "어디까지 받았는지도 남아 있다");
+  assert.equal(await store.getMeta("lastSyncAt"), iso(T0));
+  assert.equal(await store.folders.getMeta("cursor"), 9);
+  assert.equal(await store.folders.getMeta("ready"), true);
+
+  // 잠금은 비어 있고, 처음부터 받는다. 바로 적고 찾을 수 있다 (올릴 것 찾아보기 포함).
+  assert.deepEqual(await store.locks.all(), []);
+  assert.deepEqual(await store.locks.getDirty(), []);
+  assert.deepEqual(await store.locks.countPending(), { waiting: 0, failed: 0 });
+  assert.equal(await store.locks.getMeta("cursor"), undefined, "잠금은 처음부터 받는다");
+  assert.equal(await store.locks.getMeta("ready"), undefined);
+  const written = await store.applyPlan({ locks: [{ op: "lock", path: "자연" }] }, T0 + 1000);
+  assert.deepEqual(written.locks.map((row) => [row.id, row.kind, row.path]), [[lockId("user-1", "folder", "자연"), "folder", "자연"]]);
+  assert.deepEqual((await store.locks.getDirty()).map((row) => row.path), ["자연"]);
+  await store.locks.setMeta("cursor", 4);
+  assert.equal(await store.getMeta("cursor"), 7, "잠금의 기록은 항목·폴더의 기록과 섞이지 않는다");
+  assert.equal(await store.folders.getMeta("cursor"), 9);
+  store.close();
+  assert.deepEqual(await shapeOf(idb, dbNameFor("user-1")), { version: 3, stores: ["folders", "items", "locks", "meta"] });
+
+  // 다시 열어도 그대로다
+  const again = await openStore("user-1", { idb });
+  assert.equal((await again.all()).length, 2);
+  assert.equal((await again.folders.all()).length, 2);
+  assert.deepEqual((await again.locks.all()).map((row) => row.path), ["자연"]);
+  assert.equal(await again.locks.getMeta("cursor"), 4);
+  again.close();
+});
+
+test("처음 만드는 보관소에도, 맨 처음 판(0.1)에서 바로 올라온 보관소에도 잠금 저장소가 생긴다", async () => {
+  const idb = new IDBFactory();
+  const made = await openStore("user-1", { idb });
+  assert.deepEqual(await made.locks.all(), []);
+  made.close();
+  assert.deepEqual(await shapeOf(idb, dbNameFor("user-1")), { version: 3, stores: ["folders", "items", "locks", "meta"] });
+
+  // 0.1 판(1)의 보관소: 폴더 저장소도 잠금 저장소도 없다
+  const first = await new Promise((resolve, reject) => {
+    const open = idb.open(dbNameFor("user-2"), 1);
+    open.onupgradeneeded = () => {
+      open.result.createObjectStore("items", { keyPath: "id" }).createIndex("dirty", "dirty");
+      open.result.createObjectStore("meta");
+    };
+    open.onsuccess = () => resolve(open.result);
+    open.onerror = () => reject(open.error);
+  });
+  first.close();
+  const store = await openStore("user-2", { idb });
+  const written = await store.applyPlan({ folders: [{ op: "ensure", path: "여행" }], locks: [{ op: "lock", path: "여행" }] }, T0);
+  assert.deepEqual([written.folders.length, written.locks.length], [1, 1]);
+  store.close();
+  assert.deepEqual(await shapeOf(idb, dbNameFor("user-2")), { version: 3, stores: ["folders", "items", "locks", "meta"] });
+});
+
+test("잠금 지시가 없는 계획은 예전과 똑같이 적히고, 잠금은 건드리지 않는다", async () => {
+  const store = await fresh();
+  await store.applyPlan({ locks: [{ op: "lock", path: "개인" }] }, T0);
+  const before = await store.locks.all();
+
+  const a = make("https://a.example/");
+  const first = await store.applyPlan({ newItems: [{ ...a, folder: "개발" }], folders: [{ op: "ensure", path: "여행" }] }, T0 + 1000);
+  assert.deepEqual(Object.keys(first).sort(), ["folders", "items", "locks"]);
+  assert.deepEqual(first.locks, [], "잠금 지시가 없으면 빈 목록");
+  assert.deepEqual(first.items.map((item) => item.id), [a.id]);
+  assert.deepEqual(first.folders.map((row) => row.path).sort(), ["개발", "여행"]);
+
+  const second = await store.applyPlan({ items: [{ id: a.id, patch: { title: "고침" } }] }, T0 + 2000);
+  assert.deepEqual([second.items.length, second.folders, second.locks], [1, [], []]);
+  assert.deepEqual(await store.applyPlan({}, T0 + 3000), { items: [], folders: [], locks: [] });
+  assert.deepEqual(await store.applyPlan({ items: [], newItems: [], folders: [], locks: [] }, T0 + 3000), { items: [], folders: [], locks: [] });
+  assert.deepEqual((await store.putLocal([make("https://b.example/")])).length, 1, "putLocal 은 여전히 바뀐 항목들을 돌려준다");
+  assert.deepEqual((await store.patchLocal([{ id: a.id, patch: { note: "메모" } }])).length, 1);
+
+  assert.deepEqual(await store.locks.all(), before, "잠금 줄은 그대로다");
+  store.close();
 });

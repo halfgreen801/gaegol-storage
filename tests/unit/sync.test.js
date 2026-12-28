@@ -3,9 +3,9 @@ import test from "node:test";
 
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 
-import { createItem, toRow, trashItem } from "../../js/core/model.js";
+import { createItem, findProblem, toRow, trashItem } from "../../js/core/model.js";
 import { openStore } from "../../js/core/store.js";
-import { PULL_PAGE, PUSH_BATCH, RemoteError, syncOnce } from "../../js/core/sync.js";
+import { PULL_PAGE, PUSH_BATCH, receiveFirst, RemoteError, sendFirst, syncOnce } from "../../js/core/sync.js";
 import { FakeServer } from "../support/fake-remote.js";
 
 globalThis.IDBKeyRange = IDBKeyRange;
@@ -522,4 +522,284 @@ test("올리는 줄은 모두 같은 칸을 갖는다 (서버가 묶음을 받�
   const a = toRow(createItem({ url: "https://a.example/" }, T0).item);
   const b = toRow(trashItem(createItem({ url: "https://b.example/", isReading: true, tags: ["x"] }, T0).item, T0 + 1));
   assert.deepEqual(Object.keys(a), Object.keys(b));
+});
+
+// ------------------------------------------------------------ 이 줄들보다 먼저 오가야 하는 것 (폴더 잠금이 쓴다)
+
+/** 서버를 부른 순서를 적어 두는 창구 */
+function recording(remote, events) {
+  return {
+    ...remote,
+    pull: async (...args) => {
+      events.push("pull");
+      return remote.pull(...args);
+    },
+    push: async (rows) => {
+      events.push(`push ${rows.length}`);
+      return remote.push(rows);
+    },
+  };
+}
+
+test("올리기 직전에 부르는 일(beforePush): 올릴 것이 있을 때만, 받은 뒤 올리기 전에 한 번 부른다", async () => {
+  const server = newServer();
+  const mac = await device(server);
+  const events = [];
+  const remote = recording(mac.remote, events);
+  const beforePush = () => events.push("before");
+
+  // 올릴 것이 없으면 부르지 않는다
+  await syncOnce({ store: mac.store, remote, beforePush });
+  assert.deepEqual(events, ["pull"]);
+
+  // 올릴 것이 여러 묶음이어도 한 번만, 첫 묶음보다 먼저 부른다
+  events.length = 0;
+  for (let i = 0; i <= PUSH_BATCH; i += 1) await mac.add(`https://example.com/${i}`, T0 + i);
+  const stats = await syncOnce({ store: mac.store, remote, beforePush });
+  assert.equal(stats.pushed, PUSH_BATCH + 1);
+  assert.deepEqual(events.slice(0, 4), ["pull", "before", `push ${PUSH_BATCH}`, "push 1"]);
+  assert.equal(events.filter((event) => event === "before").length, 1);
+
+  // 한도를 넘어 서버에 보내지 않을 줄뿐이어도 (올릴 것으로 읽혔으므로) 부른다
+  events.length = 0;
+  const long = await mac.add("https://example.com/long", T0);
+  await mac.store.putLocal([{ ...long, title: "가".repeat(400) }]);
+  await syncOnce({ store: mac.store, remote, beforePush });
+  assert.deepEqual(events, ["pull", "before"]);
+  // 거절된 줄만 남아 있으면 올릴 것이 없다. 받기만 하는 맞추기에서는 부르지 않는다.
+  events.length = 0;
+  await syncOnce({ store: mac.store, remote, beforePush });
+  assert.deepEqual(events, ["pull"]);
+});
+
+test("올리기 직전에 부르는 일은 올릴 것을 읽은 다음에 불린다: 그 사이에 생긴 변경은 이번에 올라가지 않는다", async () => {
+  // 항목과 잠금은 기기에 한 묶음으로 적힌다. 올릴 항목을 먼저 읽고 잠금을 나중에 읽어야, 읽은 항목에 딸린
+  // 잠금이 빠지지 않는다. 순서가 뒤집히면 그 사이에 적힌 항목이 자기 잠금보다 먼저 올라갈 수 있다.
+  const server = newServer();
+  const mac = await device(server);
+  await mac.add("https://example.com/first", T0);
+  await syncOnce({
+    store: mac.store,
+    remote: mac.remote,
+    beforePush: () => mac.add("https://example.com/late", T0 + 1000),
+  });
+  assert.deepEqual([...server.rows.values()].map((row) => row.url), ["https://example.com/first"]);
+  assert.deepEqual((await mac.store.getDirty()).map((item) => item.url), ["https://example.com/late"]);
+  await mac.sync();
+  assert.equal(server.rows.size, 2, "다음 맞추기에 올라간다");
+});
+
+test("올리기 직전에 부르는 일이 실패하면 아무것도 올리지 않고 그 오류로 끝난다", async () => {
+  const server = newServer();
+  const mac = await device(server);
+  await mac.add("https://a.example/", T0);
+  const boom = new RemoteError("server", "서버에 문제가 생겼습니다", { status: 500 });
+  await assert.rejects(
+    syncOnce({
+      store: mac.store,
+      remote: mac.remote,
+      beforePush: async () => {
+        throw boom;
+      },
+    }),
+    (error) => error === boom,
+  );
+  assert.equal(server.calls.push, 0);
+  assert.equal(server.rows.size, 0);
+  assert.equal((await mac.store.getDirty()).length, 1, "올릴 것은 그대로 남아 다음에 올라간다");
+  assert.equal((await mac.sync()).pushed, 1);
+});
+
+test("먼저 올리기(sendFirst): 올릴 것 가운데 조건에 맞는 줄만 올리고, 받지는 않는다", async () => {
+  const server = newServer();
+  const mac = await device(server);
+  const codec = { toRow, findProblem, goesFirst: (item) => item.isReading };
+  const first = await mac.add("https://example.com/first", T0, { isReading: true });
+  const rest = await mac.add("https://example.com/rest", T0);
+  const seen = [];
+
+  const stats = await sendFirst({ store: mac.store, remote: mac.remote, codec, onChanged: (rows) => seen.push(...rows) });
+  assert.deepEqual(stats, { pushed: 1, superseded: 0, failed: 0 });
+  assert.deepEqual([...server.rows.keys()], [first.id]);
+  assert.deepEqual(server.calls, { pull: 0, push: 1, fetch: 0 }, "올리기만 한다");
+  assert.deepEqual(seen.map((item) => [item.id, item.dirty, item.rev]), [[first.id, 0, 1]], "기기에 적힌 것을 알린다");
+  assert.deepEqual((await mac.store.getDirty()).map((item) => item.id), [rest.id]);
+  assert.equal(await mac.store.getMeta("cursor"), undefined, "어디까지 받았는지는 건드리지 않는다");
+  assert.equal(await mac.store.getMeta("lastSyncAt"), undefined, "맞춘 것으로 치지 않는다");
+
+  // 조건에 맞는 것이 없으면 서버를 부르지 않는다. 조건이 없는 규칙(항목, 폴더 줄)으로는 아무것도 하지 않는다.
+  assert.deepEqual(await sendFirst({ store: mac.store, remote: mac.remote, codec }), { pushed: 0, superseded: 0, failed: 0 });
+  assert.deepEqual(await sendFirst({ store: mac.store, remote: mac.remote, codec: { toRow, findProblem } }), { pushed: 0, superseded: 0, failed: 0 });
+  assert.equal(server.calls.push, 1);
+
+  // 이어지는 맞추기가 나머지를 올린다. 먼저 올린 줄은 다시 올리지 않는다.
+  server.calls.push = 0;
+  const after = await mac.sync();
+  assert.equal(after.pushed, 1);
+  assert.equal(server.calls.push, 1);
+  assert.equal(server.rows.size, 2);
+  const phone = await device(server);
+  await phone.sync();
+  await assertSame(mac, phone);
+
+  // 많으면 나누어 올린다
+  for (let i = 0; i <= PUSH_BATCH; i += 1) await mac.add(`https://example.com/many/${i}`, T0 + i, { isReading: true });
+  server.calls.push = 0;
+  assert.equal((await sendFirst({ store: mac.store, remote: mac.remote, codec })).pushed, PUSH_BATCH + 1);
+  assert.equal(server.calls.push, 2);
+});
+
+test("먼저 올리기: 서버가 더 나중 수정을 갖고 있어 받지 않은 줄은 그대로 두고, 이어지는 맞추기가 정리한다", async () => {
+  const server = newServer();
+  const [mac, phone] = await Promise.all([device(server), device(server)]);
+  const codec = { toRow, findProblem, goesFirst: () => true };
+  const item = await mac.add("https://a.example/", T0);
+  await mac.sync();
+  await phone.sync();
+  await phone.edit(item.id, { title: "폰에서 나중에 고침" }, T0 + 9000);
+  await phone.sync();
+  await mac.edit(item.id, { title: "맥에서 먼저 고침" }, T0 + 5000);
+
+  const stats = await sendFirst({ store: mac.store, remote: mac.remote, codec });
+  assert.deepEqual(stats, { pushed: 0, superseded: 1, failed: 0 });
+  assert.equal(server.rows.get(item.id).title, "폰에서 나중에 고침");
+  const waiting = await mac.store.get(item.id);
+  assert.deepEqual([waiting.title, waiting.dirty, waiting.syncError], ["맥에서 먼저 고침", 1, null], "아직 정리하지 않는다");
+
+  await mac.sync();
+  assert.deepEqual(await mac.live(), ["폰에서 나중에 고침"]);
+  await assertSame(mac, phone);
+});
+
+test("먼저 올리기: 서버가 받지 않을 줄은 표시해 두고 나머지를 올린다. 서버 문제는 그대로 전한다", async () => {
+  const server = newServer();
+  const mac = await device(server);
+  const codec = { toRow, findProblem, goesFirst: () => true };
+  const good = await mac.add("https://example.com/good", T0);
+  const long = await mac.add("https://example.com/long", T0);
+  await mac.store.putLocal([{ ...long, title: "가".repeat(400) }]);
+  const refused = await mac.add("https://example.com/refused", T0);
+  server.rejectRow = (row) => row.id === refused.id;
+
+  const stats = await sendFirst({ store: mac.store, remote: mac.remote, codec });
+  assert.deepEqual(stats, { pushed: 1, superseded: 0, failed: 2 });
+  assert.deepEqual([...server.rows.keys()], [good.id]);
+  assert.ok((await mac.store.get(long.id)).syncError, "한도를 넘는 줄은 보내기 전에 걸러진다");
+  assert.ok((await mac.store.get(refused.id)).syncError, "서버가 거절한 줄 하나가 나머지를 막지 않는다");
+
+  // 거절된 줄은 다시 보내지 않는다. 다시 해 보라고 했을 때만 보낸다.
+  server.calls.push = 0;
+  await sendFirst({ store: mac.store, remote: mac.remote, codec });
+  assert.equal(server.calls.push, 0);
+  server.rejectRow = null;
+  assert.deepEqual(await sendFirst({ store: mac.store, remote: mac.remote, codec, includeFailed: true }), { pushed: 1, superseded: 0, failed: 1 });
+  assert.equal(server.rows.size, 2);
+
+  // 표가 없다는 것을 포함해, 서버 문제는 종류와 함께 그대로 전한다 (어떻게 다룰지는 부른 쪽이 정한다)
+  await mac.add("https://example.com/next", T0);
+  for (const kind of ["network", "auth", "setup", "permission", "server"]) {
+    server.fail(new RemoteError(kind, kind));
+    await assert.rejects(sendFirst({ store: mac.store, remote: mac.remote, codec }), (error) => error instanceof RemoteError && error.kind === kind);
+  }
+  assert.equal(server.rows.size, 2);
+  assert.equal((await sendFirst({ store: mac.store, remote: mac.remote, codec })).pushed, 1);
+});
+
+test("먼저 받기(receiveFirst): 받을 것 가운데 조건에 맞는 줄만 받아 적는다. 올리지 않고, 어디까지 받았는지도 그대로 둔다", async () => {
+  const server = newServer();
+  const [mac, phone] = await Promise.all([device(server), device(server)]);
+  const codec = { toRow, findProblem, goesFirst: (item) => item.isReading };
+  const first = await mac.add("https://example.com/first", T0, { isReading: true });
+  const rest = await mac.add("https://example.com/rest", T0 + 1);
+  await mac.sync();
+  // 폰에는 아직 올리지 않은 것이 하나 있다
+  const own = await phone.add("https://example.com/own", T0 + 2);
+  server.calls = { pull: 0, push: 0, fetch: 0 };
+  const seen = [];
+  const early = () => receiveFirst({ store: phone.store, remote: phone.remote, codec, onChanged: (rows) => seen.push(...rows) });
+
+  assert.deepEqual(await early(), { pulled: 2 }, "서버가 보낸 줄 수다 (남겨 둔 줄도 센다)");
+  assert.deepEqual(seen.map((item) => [item.id, item.dirty, item.rev]), [[first.id, 0, server.rows.get(first.id).rev]], "조건에 맞는 줄만 적고 알린다");
+  assert.deepEqual((await phone.store.all()).map((item) => item.url).sort(), ["https://example.com/first", "https://example.com/own"]);
+  assert.deepEqual(server.calls, { pull: 2, push: 0, fetch: 0 }, "받기만 한다 (받은 쪽 하나 + 끝 확인 하나)");
+  assert.equal((await phone.store.get(own.id)).dirty, 1, "올릴 것은 그대로 남아 있다");
+  assert.equal(await phone.store.getMeta("cursor"), undefined, "어디까지 받았는지는 건드리지 않는다");
+  assert.equal(await phone.store.getMeta("lastSyncAt"), undefined, "맞춘 것으로 치지 않는다");
+
+  // 다시 불러도 같은 줄을 또 적지 않는다. 조건이 없는 규칙(항목, 폴더 줄)으로는 서버에 묻지도 않는다.
+  seen.length = 0;
+  assert.deepEqual(await early(), { pulled: 2 });
+  assert.deepEqual(seen, []);
+  server.calls.pull = 0;
+  assert.deepEqual(await receiveFirst({ store: phone.store, remote: phone.remote, codec: { toRow, findProblem } }), { pulled: 0 });
+  assert.equal(server.calls.pull, 0);
+
+  // 이어지는 맞추기는 같은 자리(처음)부터 다시 받아 남겨 둔 줄을 적는다. 먼저 적은 줄은 '이미 아는 줄'로 지나간다.
+  const from = [];
+  const remote = { ...phone.remote, pull: (after, limit) => (from.push(after), phone.remote.pull(after, limit)) };
+  const changed = [];
+  const stats = await syncOnce({ store: phone.store, remote, onChanged: (rows) => changed.push(...rows) });
+  assert.equal(from[0], 0, "먼저 받기가 지나간 자리를 건너뛰지 않는다");
+  assert.deepEqual([stats.pulled, stats.pushed], [2 + 1, 1]);
+  assert.equal(changed.filter((item) => item.id === rest.id).length, 1, "남겨 둔 줄을 이때 적는다");
+  assert.equal(changed.filter((item) => item.id === first.id).length, 0, "먼저 적은 줄을 두 번 적지 않는다");
+  assert.equal(await phone.store.getMeta("cursor"), 3);
+  await mac.sync();
+  await assertSame(mac, phone);
+});
+
+test("먼저 받기: 많으면 나누어 받고, 이 기기에서 더 나중에 고친 것은 덮어쓰지 않는다", async () => {
+  const server = newServer();
+  const [mac, phone] = await Promise.all([device(server), device(server)]);
+  const codec = { toRow, findProblem, goesFirst: (item) => item.isReading };
+  const total = PULL_PAGE + 10;
+  const items = Array.from({ length: total }, (_, n) => createItem({ url: `https://example.com/${n}`, title: `글 ${n}`, isReading: n % 2 === 0 }, T0 + n).item);
+  await mac.store.putLocal(items);
+  await mac.sync();
+  await phone.sync();
+
+  // 맥에서 끝의 넷만 빼고 모두 고쳐 올린다. 그 가운데 둘은 폰에서도 고쳤다: 하나는 맥보다 먼저, 하나는 맥보다 나중에.
+  const edited = items.slice(0, total - 4);
+  await mac.store.patchLocal(edited.map((item) => ({ id: item.id, patch: { note: "맥에서 고침" } })), T0 + 5000);
+  await mac.sync();
+  await phone.edit(items[0].id, { title: "폰에서 먼저 고침" }, T0 + 4000);
+  await phone.edit(items[2].id, { title: "폰에서 나중에 고침" }, T0 + 6000);
+
+  server.calls.pull = 0;
+  const seen = [];
+  const stats = await receiveFirst({ store: phone.store, remote: phone.remote, codec, onChanged: (rows) => seen.push(...rows) });
+  assert.equal(stats.pulled, edited.length, "마지막으로 받은 번호 뒤의 줄만 받는다 (고치지 않은 넷은 다시 오지 않는다)");
+  assert.equal(server.calls.pull, 3, "500개, 6개, 끝 확인");
+  const stored = new Map((await phone.store.all()).map((item) => [item.id, item]));
+  const early = edited.filter((item) => item.isReading);
+  assert.ok(early.slice(2).every((item) => stored.get(item.id).note === "맥에서 고침"), "조건에 맞는 줄은 두 쪽 모두에서 받았다");
+  assert.ok(items.filter((item) => !item.isReading).every((item) => stored.get(item.id).note === ""), "나머지는 아직 받지 않았다");
+  assert.deepEqual([stored.get(items[0].id).title, stored.get(items[0].id).dirty], ["글 0", 0], "서버의 줄이 더 나중이면 그쪽이 남는다");
+  assert.deepEqual([stored.get(items[2].id).title, stored.get(items[2].id).dirty], ["폰에서 나중에 고침", 1], "이 기기의 줄이 더 나중이면 그대로 둔다");
+  assert.equal(seen.length, early.length);
+  assert.equal(await phone.store.getMeta("cursor"), total, "어디까지 받았는지는 먼저 받기 전 그대로다");
+
+  await phone.sync();
+  await mac.sync();
+  await assertSame(mac, phone);
+  assert.equal((await mac.store.get(items[2].id)).title, "폰에서 나중에 고침");
+});
+
+test("먼저 받기: 서버 문제는 종류와 함께 그대로 전한다. 그때까지 적은 것은 남고, 다음에 이어진다", async () => {
+  const server = newServer();
+  const [mac, phone] = await Promise.all([device(server), device(server)]);
+  const codec = { toRow, findProblem, goesFirst: () => true };
+  await mac.add("https://a.example/", T0);
+  await mac.sync();
+  for (const kind of ["network", "auth", "setup", "permission", "server"]) {
+    server.fail(new RemoteError(kind, kind));
+    await assert.rejects(receiveFirst({ store: phone.store, remote: phone.remote, codec }), (error) => error instanceof RemoteError && error.kind === kind);
+  }
+  assert.equal((await phone.store.all()).length, 0);
+  assert.deepEqual(await receiveFirst({ store: phone.store, remote: phone.remote, codec }), { pulled: 1 });
+  assert.equal((await phone.store.all()).length, 1);
+
+  // 서버가 번호 순서를 지키지 않으면 받기와 똑같이 멈춘다 (끝없이 되묻지 않는다)
+  const stuck = { ...phone.remote, pull: async () => [{ ...toRow(createItem({ url: "https://b.example/" }, T0).item), rev: 0 }] };
+  await assert.rejects(receiveFirst({ store: phone.store, remote: stuck, codec }), /순서 번호/);
 });

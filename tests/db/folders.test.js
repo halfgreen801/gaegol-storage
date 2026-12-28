@@ -115,8 +115,13 @@ test("지금의 SQL 을 다시 실행하면 폴더 표가 생기고, 있던 항�
     "select tablename, count(*)::int as n from pg_policies where schemaname = 'public' group by tablename order by tablename",
   );
   // 폴더 표에는 읽기·넣기·고치기 규칙 3개. 항목 표에는 예전 SQL 이 만든 지우기 규칙(쓰이지 않는다)과
-  // 지식창고가 읽어 가는 함수를 위한 읽기 규칙이 하나씩 더 있다. 열쇠 표에는 규칙이 없다 (함수만 드나든다).
-  assert.deepEqual(policies.rows, [{ tablename: "storage_folders", n: 3 }, { tablename: "storage_items", n: 5 }]);
+  // 지식창고가 읽어 가는 함수를 위한 읽기 규칙이 하나씩 더 있다. 잠금 표에는 규칙 3개와, 그 함수가
+  // 잠근 폴더를 알아보기 위한 읽기 규칙 하나. 열쇠 표에는 규칙이 없다 (함수만 드나든다).
+  assert.deepEqual(policies.rows, [
+    { tablename: "storage_folders", n: 3 },
+    { tablename: "storage_items", n: 5 },
+    { tablename: "storage_locks", n: 4 },
+  ]);
   // 예전 SQL 이 주었던 '줄 지우기' 권한은 거둔다
   const canDelete = await db.pool.query(
     `select has_table_privilege('authenticated', 'public.storage_items', 'DELETE') as items,

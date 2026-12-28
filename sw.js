@@ -27,6 +27,7 @@ const SHELL_FILES = [
   "./js/core/folders.js",
   "./js/core/importer.js",
   "./js/core/incoming.js",
+  "./js/core/locks.js",
   "./js/core/model.js",
   "./js/core/remote-supabase.js",
   "./js/core/store.js",
